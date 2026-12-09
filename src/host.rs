@@ -3712,11 +3712,20 @@ fn deref_in(heap: &[HostObj], mut id: u32) -> u32 {
     id
 }
 
+/// The field name Go gives an embedded field of struct type `type_name`: the
+/// unqualified type name, without type arguments — `Inst` for the linker's
+/// `regexp/syntax.Inst`, `Base` for `Base[int]`.
+fn embedded_field_name(type_name: &str) -> &str {
+    let bare = type_name.split('[').next().unwrap_or(type_name);
+    bare.rsplit('.').next().unwrap_or(bare)
+}
+
 /// Find the struct that declares `name` through `root`'s embedded fields, and
 /// return its heap id. An embedded field is one whose field name equals the
-/// type name of the struct it holds — exactly how the parser records
-/// `struct { Base }`. The search is breadth-first so the shallowest depth wins,
-/// matching Go's promotion rule.
+/// type name of the struct it holds, unqualified ([`embedded_field_name`]) —
+/// exactly how the parser records `struct { Base }` and `struct { pkg.Base }`.
+/// The search is breadth-first so the shallowest depth wins, matching Go's
+/// promotion rule.
 fn embedded_field_owner(heap: &[HostObj], root: u32, name: &str) -> Option<u32> {
     let mut frontier = vec![root];
     // Embedding is acyclic in Go (a struct cannot embed itself by value), so
@@ -3739,7 +3748,7 @@ fn embedded_field_owner(heap: &[HostObj], root: u32, name: &str) -> Option<u32> 
                 else {
                     continue;
                 };
-                if fname != type_name {
+                if fname != embedded_field_name(type_name) {
                     continue; // a named field, not an embedded one
                 }
                 if inner_fields.iter().any(|(f, _)| f == name) {

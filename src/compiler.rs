@@ -1368,12 +1368,20 @@ fn promoted_methods(prog: &Program) -> Vec<Func> {
         .iter()
         .map(|t| (t.name.as_str(), t.fields.iter().collect()))
         .collect();
-    // The embedded fields of `ty`, by name — which is their type's name.
-    let embedded = |ty: &str| -> Vec<String> {
+    // The embedded fields of `ty`: each field's name and the type it holds.
+    // The name is the type's own, unqualified — `PathError` for an embedded
+    // `fs.PathError`, which the linker has qualified to `io/fs.PathError`.
+    let embedded = |ty: &str| -> Vec<(String, String)> {
         prog.types
             .iter()
             .find(|t| t.name == ty)
-            .map(|t| t.embedded.clone())
+            .map(|t| {
+                t.fields
+                    .iter()
+                    .filter(|f| t.is_embedded(&f.name))
+                    .map(|f| (f.name.clone(), base_type(&f.ty)))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let declared: HashSet<(&str, &str)> = prog
@@ -1413,7 +1421,7 @@ fn promoted_methods(prog: &Program) -> Vec<Func> {
                 })
         };
         for t in prog.types.iter() {
-            for inner in embedded(&t.name) {
+            for (field, inner) in embedded(&t.name) {
                 let sources: Vec<&Func> = prog
                     .funcs
                     .iter()
@@ -1435,7 +1443,7 @@ fn promoted_methods(prog: &Program) -> Vec<Func> {
                     if !prog.promotes_method(&t.name, &src.name) {
                         continue; // ambiguous, or shadowed by a field
                     }
-                    round.push(forwarder(&t.name, &inner, src));
+                    round.push(forwarder(&t.name, &field, src));
                 }
             }
             // An embedded *interface* (`struct { sort.Interface }`) promotes its
