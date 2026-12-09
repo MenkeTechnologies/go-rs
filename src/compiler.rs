@@ -504,6 +504,14 @@ struct Compiler {
     /// The current function's declared result types, so `return nil` for a
     /// slice/map result emits that type's typed nil rather than a bare `Undef`.
     fn_results: Vec<String>,
+    /// The static type of each package-level variable, as its declaration at the
+    /// top of `main` recorded it: `(types, decl_types, ptr_types)` entries.
+    /// A function body starts from a cleared symbol table, and Go's package
+    /// block encloses it, so each body is seeded with these — a `map[K]T` global
+    /// misses with `T`'s zero, a `uint8` global wraps, a struct global copies.
+    /// The first declaration of a name wins: a `main` local that shadows a
+    /// global comes later in `main`'s body, and no function can see it.
+    global_tys: HashMap<String, (NumType, String, Option<String>)>,
 }
 
 /// Whether the program (a function body, recursing everywhere including nested
@@ -1908,6 +1916,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         active_cell_captures: HashSet::new(),
         named_results: Vec::new(),
         fn_results: Vec::new(),
+        global_tys: HashMap::new(),
     };
 
     // ── main body (global scope) ──
@@ -1962,6 +1971,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
     }
     for s in &prog.main {
         c.stmt(s)?;
+        c.record_global_tys(s);
     }
     c.resolve_gotos()?;
     // `return` inside `main`, and any panic unwind, jump here; run any deferred
@@ -2013,6 +2023,38 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
 }
 
 impl Compiler {
+    /// Record the static type of each name `s` (a statement at the top of
+    /// `main`) declares, once [`Self::stmt`] has lowered it — see
+    /// [`Self::global_tys`].
+    fn record_global_tys(&mut self, s: &Stmt) {
+        for name in collect_globals(std::slice::from_ref(s)) {
+            if self.global_tys.contains_key(&name) {
+                continue;
+            }
+            let nt = self.types.get(&name).copied().unwrap_or(NumType::Unknown);
+            let decl = self.decl_types.get(&name).cloned().unwrap_or_default();
+            let ptr = self.ptr_types.get(&name).cloned();
+            self.global_tys.insert(name, (nt, decl, ptr));
+        }
+    }
+
+    /// Start a function body's symbol table from the package block's: every
+    /// global's recorded type. A parameter or local of the same name is
+    /// inserted after, so it shadows the global as Go's scoping does.
+    fn seed_global_tys(&mut self) {
+        for (name, (nt, decl, ptr)) in &self.global_tys {
+            if *nt != NumType::Unknown {
+                self.types.insert(name.clone(), *nt);
+            }
+            if !decl.is_empty() {
+                self.decl_types.insert(name.clone(), decl.clone());
+            }
+            if let Some(p) = ptr {
+                self.ptr_types.insert(name.clone(), p.clone());
+            }
+        }
+    }
+
     fn compile_func(&mut self, f: &Func) -> Result<(), String> {
         let entry = self.b.current_pos();
         let name_idx = self.b.add_name(&sub_name(f));
@@ -2022,6 +2064,7 @@ impl Compiler {
         self.types.clear();
         self.decl_types.clear();
         self.ptr_types.clear();
+        self.seed_global_tys();
         // Names bound to a function literal are per *function*, like the slots
         // they live in. Carrying them across a body made a parameter dispatch
         // to whatever lambda an unrelated function had bound to that name:
@@ -2692,6 +2735,7 @@ impl Compiler {
         self.types.clear();
         self.decl_types.clear();
         self.ptr_types.clear();
+        self.seed_global_tys();
         // Same reason as in `compile_func`: a lambda body is compiled with a
         // fresh symbol table, so a closure name it inherited from whichever
         // function was compiled before it is not its own. A captured closure is
