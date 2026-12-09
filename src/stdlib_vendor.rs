@@ -25,6 +25,9 @@ pub const PACKAGES: &[(&str, &str)] = &[
     ("slices", include_str!("../goroot/slices.go")),
     ("maps", include_str!("../goroot/maps.go")),
     ("math/bits", include_str!("../goroot/bits.go")),
+    ("unicode", include_str!("../goroot/unicode.go")),
+    ("regexp", include_str!("../goroot/regexp.go")),
+    ("regexp/syntax", include_str!("../goroot/regexp_syntax.go")),
 ];
 
 /// The source of vendored package `path`, or `None` if it is not vendored.

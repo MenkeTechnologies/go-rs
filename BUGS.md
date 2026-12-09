@@ -896,6 +896,11 @@ it is not a change go-rs can make alone.
 Go's own `math/bits` meets it in `Reverse8` and `Reverse16`, which index a
 string constant of bytes (`rev8tab`) — `bits.Reverse8(1)` is `194` (the first
 byte of U+0080's encoding) where Go answers `128`.
+So do `encoding/hex` and `encoding/base64`, whose decode tables are string
+constants of `\xff` bytes (`reverseHexTable`, `decodeMapInitialize`):
+`hex.DecodeString` reports `invalid byte` on valid input, and
+`base64.NewEncoding` panics `encoding alphabet includes duplicate symbols`.
+Their encoding halves do not index such a table and agree with Go.
 
 ## A `type` declaration inside a function body is not scoped to its block
 

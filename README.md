@@ -376,13 +376,16 @@ named results; `return f()` may spread a multi-value call) — both build errors
 
 **Bundled packages.** The standard-library packages vendored into the binary
 (`errors`, `sync`, `sync/atomic`, `time`, `unicode/utf8`, `unicode/utf16`, `cmp`, `io`, `bufio`, `bytes`,
-`iter`, `slices`, `maps`, `math/bits`, `io/fs`, `syscall`, `internal/oserror`) always resolve to the binary's own copy; any other import resolves from `~/.go-rs/src`, then from
+`iter`, `slices`, `maps`, `math/bits`, `io/fs`, `syscall`, `internal/oserror`, `unicode`, `regexp`,
+`regexp/syntax`) always resolve to the binary's own copy; any other import resolves from `~/.go-rs/src`, then from
 `$GOROOT/src`. `go install-std` writes the vendored packages into
 `~/.go-rs/src` as readable source. Any package placed under `~/.go-rs/src`
 (or `$GOPATH/src`) is importable — go-rs is an executor for real Go source, not a
 curated subset. A package's defined non-struct types (`type SpecialCase
 []CaseRange`) are qualified and linked like its structs, which is what lets
-`unicode` run from its real source, and `%T` names a package's type by its
+`unicode` run from its real source, a struct embedding another package's type
+(`struct { syntax.Inst }`) promotes its fields and methods, and `regexp` runs
+unchanged from Go's own source — the one-pass matcher, the backtracker and the NFA — and `%T` names a package's type by its
 package (`week.Day`, not `main.Day`).
 
 `strings.Map` and the `strings` functions taking a function (`IndexFunc`,
