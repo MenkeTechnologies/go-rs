@@ -3495,6 +3495,50 @@ func main() {
     assert_eq!(stdout, "true hi\n");
 }
 
+/// A package function's receiver, parameters and named results shadow the
+/// package-level names they share. The linker qualified them as the package's
+/// own: `func New(encoder string)` beside `type encoder struct` read the type,
+/// so `encoding/base64.NewEncoding` saw an empty alphabet. Expected output is
+/// `go run`'s in GOPATH mode (go1.27.5).
+#[test]
+fn package_function_parameters_shadow_package_names() {
+    let home = tempfile::tempdir().expect("temp home");
+    let pkg = home.path().join("src/shadow");
+    std::fs::create_dir_all(&pkg).expect("mkdir");
+    std::fs::write(
+        pkg.join("shadow.go"),
+        "package shadow\n\ntype encoder struct{ n int }\n\nvar counter = 5\n\ntype T struct{ V int }\n\n\
+         func (counter T) Get() int { return counter.V }\n\n\
+         func New(encoder string) int { return len(encoder) }\n\n\
+         func Named(x int) (counter int) {\n\tcounter = x + 1\n\treturn\n}\n\n\
+         func Param(counter int) int { return counter * 3 }\n\n\
+         func Global() int { return counter }\n",
+    )
+    .expect("write shadow");
+    let mut f = tempfile::Builder::new()
+        .suffix(".go")
+        .tempfile()
+        .expect("temp file");
+    f.write_all(
+        b"package main\n\nimport (\n\t\"fmt\"\n\t\"shadow\"\n)\n\nfunc main() {\n\
+          \tfmt.Println(shadow.New(\"abc\"), shadow.T{7}.Get(), shadow.Named(1), shadow.Param(2), shadow.Global())\n}\n",
+    )
+    .expect("write source");
+    let out = Command::new(env!("CARGO_BIN_EXE_go"))
+        .env("GO_RS_HOME", home.path())
+        .arg("run")
+        .arg(f.path())
+        .output()
+        .expect("spawn go binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout:?} {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout, "3 7 2 6 5\n");
+}
+
 /// A pointer-receiver method on a defined slice or integer type rebinds the
 /// caller's value. It used to stop the program: `*s = …` had no address to
 /// write through ("cannot assign through a pointer to a non-composite value").

@@ -1389,7 +1389,19 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
         for r in &mut f.results {
             *r = q.qual_type(r);
         }
-        q.stmts(&mut f.body, &mut HashSet::new());
+        // The receiver, parameters and named results are bound in the body, so
+        // one that shares a package-level name (`func NewEncoding(encoder
+        // string)` beside `type encoder struct`) is not rewritten to it — the
+        // same scoping a function literal gets.
+        let mut bound: HashSet<String> = f
+            .receiver
+            .iter()
+            .chain(&f.params)
+            .map(|p| p.name.clone())
+            .chain(f.result_names.iter().cloned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        q.stmts(&mut f.body, &mut bound);
     }
     for s in &mut prog.main {
         q.stmt(s, &mut HashSet::new());
