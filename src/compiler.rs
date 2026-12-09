@@ -855,9 +855,14 @@ fn collect_captured(s: &Stmt, out: &mut HashSet<String>) {
                 ex(v, out);
             }),
             Expr::StructLit { fields, .. } => fields.iter().for_each(|(_, v)| ex(v, out)),
-            Expr::Make { len, elem_zero, .. } => {
-                if let Some(l) = len {
-                    ex(l, out);
+            Expr::Make {
+                len,
+                cap,
+                elem_zero,
+                ..
+            } => {
+                for b in [len, cap].into_iter().flatten() {
+                    ex(b, out);
                 }
                 ex(elem_zero, out);
             }
@@ -1120,9 +1125,14 @@ fn free_expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
             free_expr(v, bound, out);
         }),
         Expr::StructLit { fields, .. } => fields.iter().for_each(|(_, v)| free_expr(v, bound, out)),
-        Expr::Make { len, elem_zero, .. } => {
-            if let Some(l) = len {
-                free_expr(l, bound, out);
+        Expr::Make {
+            len,
+            cap,
+            elem_zero,
+            ..
+        } => {
+            for b in [len, cap].into_iter().flatten() {
+                free_expr(b, bound, out);
             }
             free_expr(elem_zero, bound, out);
         }
@@ -3098,9 +3108,9 @@ impl Compiler {
                     self.fv_expr(v, bound, caps);
                 }
             }
-            Expr::Make { len, .. } => {
-                if let Some(l) = len {
-                    self.fv_expr(l, bound, caps);
+            Expr::Make { len, cap, .. } => {
+                for b in [len, cap].into_iter().flatten() {
+                    self.fv_expr(b, bound, caps);
                 }
             }
             Expr::MakeChan { cap, .. } => {

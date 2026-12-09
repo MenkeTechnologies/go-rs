@@ -1693,9 +1693,14 @@ impl Qualifier {
                     self.expr(v, bound);
                 }
             }
-            Expr::Make { len, elem_zero, .. } => {
-                if let Some(l) = len {
-                    self.expr(l, bound);
+            Expr::Make {
+                len,
+                cap,
+                elem_zero,
+                ..
+            } => {
+                for b in [len, cap].into_iter().flatten() {
+                    self.expr(b, bound);
                 }
                 self.expr(elem_zero, bound);
             }
