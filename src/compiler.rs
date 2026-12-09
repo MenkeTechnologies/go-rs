@@ -4605,6 +4605,20 @@ impl Compiler {
         self.iface_methods.get(&base_type(ty))
     }
 
+    /// The result type of a single-result method `field` called through a value
+    /// of interface type `ty`, read off the method set (`context/1:lazyFlag`).
+    /// `flag := in.context(pos)` then declares a `lazyFlag`, whose own methods
+    /// `flag.match(op)` dispatches to.
+    fn iface_result_ty(&self, ty: &str, field: &str) -> Option<String> {
+        let prefix = format!("{field}/");
+        let sig = self.iface_of(ty)?.iter().find(|m| m.starts_with(&prefix))?;
+        let results = sig.split_once(':').map(|(_, r)| r).unwrap_or("");
+        match results.split(',').collect::<Vec<_>>()[..] {
+            [one] if !one.is_empty() => Some(base_type(one)),
+            _ => None,
+        }
+    }
+
     /// The runtime tag a value of written type `ty` carries ([`host::GTYPETAG`]):
     /// [`type_to_tag`], except that a pointer to a struct or to a defined
     /// scalar keeps its `*` — a value and a pointer to it are distinct dynamic
@@ -7229,6 +7243,7 @@ impl Compiler {
                     })
                     .map(|t| base_type(t))
                     .or_else(|| self.sig_result_ty(func))
+                    .or_else(|| self.iface_result_ty(&self.type_name(recv), field))
                     .unwrap_or_default(),
                 _ => self.sig_result_ty(func).unwrap_or_default(),
             },

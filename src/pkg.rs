@@ -1358,6 +1358,17 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
         for e in &mut i.embeds {
             *e = q.qual_type(e);
         }
+        // A method's result types are qualified like a func's, so the set
+        // `context/1:lazyFlag` reads `context/1:regexp.lazyFlag` and matches the
+        // signature a concrete type's method records.
+        for m in &mut i.methods {
+            if let Some((head, res)) = m.split_once(':') {
+                if !res.is_empty() {
+                    let res: Vec<String> = res.split(',').map(|r| q.qual_type(r)).collect();
+                    *m = format!("{head}:{}", res.join(","));
+                }
+            }
+        }
     }
     for f in &mut prog.funcs {
         if rename && f.receiver.is_none() {
