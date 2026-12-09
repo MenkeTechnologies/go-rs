@@ -101,8 +101,13 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     let mut init_globals: Vec<Stmt> = Vec::new();
     // Where `os`'s initializers go: just after those of the packages it needs.
     let mut os_init_at = 0;
+    // Every import path any linked package names, `main` included: a native
+    // package's Go half (`strings.Cut`, `sort.Slice`, `math.Modf`) must be linked
+    // when only an imported package — `regexp`, `html` — calls it.
+    let mut imports: HashSet<String> = main.imports.iter().cloned().collect();
     for (i, path) in order.iter().enumerate() {
         let pkg = loaded.remove(path).expect("loaded package");
+        imports.extend(pkg.imports.iter().cloned());
         init_globals.extend(pkg.main); // the package's init-order globals
         if i + 1 == os_deps {
             os_init_at = init_globals.len();
@@ -143,7 +148,7 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     // builtins, so it cannot arrive through the source-package path; it is
     // synthesized and qualified instead. Gated on the import, because a program
     // that never names `strings` cannot name the type either.
-    if main.imports.iter().any(|p| p == "strings") {
+    if imports.contains("strings") {
         add_strings_builder(&mut main)?;
         add_strings_func(&mut main)?;
         add_strings_source(&mut main)?;
@@ -157,10 +162,10 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     if uses_os {
         add_os_file(&mut main, os_init_at)?;
     }
-    if main.imports.iter().any(|p| p == "sort") {
+    if imports.contains("sort") {
         add_sort_source(&mut main)?;
     }
-    if uses_scan || main.imports.iter().any(|p| p == "math") {
+    if uses_scan || imports.contains("math") {
         add_math_source(&mut main)?;
     }
     flatten_embedded_interfaces(&mut main);
@@ -226,6 +231,7 @@ fn flatten_embedded_interfaces(prog: &mut Program) {
 /// the qualified identifier (`Qualifier::source_half`).
 pub const SORT_SOURCE: &[&str] = &[
     "Sort",
+    "Find",
     "Stable",
     "IsSorted",
     "Reverse",
