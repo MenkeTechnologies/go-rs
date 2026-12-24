@@ -24,37 +24,20 @@ A gap listed here is deliberately **not** represented by a corpus file, because
 the corpus is a green byte-parity gate. Close the gap and add the corpus file in
 the same change.
 
-## A defined type reached only through a type parameter or a nested map prints bare
+## A defined type inside a nested map prints bare
 
 ```go
 type Weekday int
 func (d Weekday) String() string { return "Wed" }
-func show[T any](v T) { fmt.Println(v) }
-show(Weekday(3))                    // go: Wed            go-rs: 3
 type S struct{ M map[string]Weekday }
 fmt.Println(S{map[string]Weekday{"a": 1}})   // go: {map[a:Wed]}  go-rs: {map[a:1]}
-func showAll(vs ...any) { fmt.Println(vs...) }
-showAll([]Weekday{1})               // go: [Wed]         go-rs: [1]
 ```
 
-A defined non-struct value is boxed with its type name
-(`HostObj::Named`) when it is converted to an interface — assignment,
-argument, return, composite element, map key, channel send, `==` against an
-interface — and unwrapped where it leaves one for a concrete type. That is
-what dispatch, type switches, assertions, `==` and `%T` read, so a `Weekday` in
-an `any` behaves as Go's does. Two conversions are not seen: a generic
-parameter is erased to its constraint rather than typed as an interface, and a
-map nested inside a struct field or a slice element is formatted by the host,
-which cannot call a method. A top-level operand — including a method result of the defined type and an
-element of a defined slice of it — a `[]T` / `[N]T` / `[]any` (or a defined
-type over one), and an exported struct field (`$stringify`'s `$withFields`
-display copy, `parity-scripts/stringer_struct_fields.go`) are rendered through
-the method, and so is a top-level `map[K]V` whose keys or values print
-through one (`HostObj::MapShown`, which keeps the original keys for `fmt`'s
-sort; `parity-scripts/stringer_map_keys_values.go`). The same erasure keeps `float32` / `uint64` widths out of an `any`,
-and a `*Weekday` handed to a type parameter (`show(&w)`) prints `%T` as
-`*int`: the pointer is the variable's cell, and only an interface box
-(`emit_iface_box`) records that it points at a `Weekday`.
+`fmt` renders through `String()` / `Error()` by a synthesized `$stringify`,
+which covers a top-level operand, a slice, array or map operand of such a type,
+a slice of one held in an interface, and an exported struct field
+(`$withFields`). A map nested inside a struct field or a slice element is
+formatted by the host, which cannot call a method.
 
 ## A nil pointer in an interface compares equal to nil
 
@@ -76,27 +59,9 @@ rather than output. go-rs represents a nil pointer as `Value::Undef`, which
 `go_type_name` maps to `<nil>`, so the pointee type is gone by the time the
 comparison, the assertion, or `%T` asks for it.
 
-This is the representation change described two entries above, seen from the
-other side: a nil slice keeps its type because it is a `HostObj::Slice`, while
+A nil slice keeps its type because it is a `HostObj::Slice`, while
 a nil pointer keeps none because it is the same `Undef` every other nil is.
-Giving nil pointers a typed representation closes this and the `%T` half of the
-defined-type entry together; both are the same missing name-on-the-value.
-## `%T` of an empty map describes it from its contents
-
-```go
-fmt.Printf("%T\n", map[string]int{})   // go: map[string]int
-                                       // go-rs: map[interface {}]interface {}
-```
-
-A map carries no element type on the object, so `go_type_name` (`src/host.rs`)
-names it from the first pair — and an empty one has none. A map whose written
-type mentions a *defined* type, a sized integer or an interface (`any`,
-`error`) is tagged at the `fmt` call site and so is named exactly
-(`map[main.myStr]main.myInt`, `map[string]interface {}`, even when empty); a
-map of other predeclared types is not, because tagging every map would put a box on the common path for
-a name that is almost always already right. A slice does not have this gap: its
-element type is stamped by `GELEM_TAG`.
-
+Giving nil pointers a typed representation closes this.
 ## A call passes at most 255 arguments
 
 ```go
@@ -311,34 +276,23 @@ indices into the scheduler's `chans` vector, so `0` is a valid one and the
 frontend has no sentinel it can emit instead: `try_recv` on an out-of-range id
 raises a panic rather than blocking, which is not what a nil channel does.
 
-## A scalar whose type is not evident at its declaration has no address
+## A package variable whose initializer does not show its type has no address
 
 ```go
-func pick() int { return 1 }
 type W struct{ v int }
-w := W{}
-x := w.v                // a field read: no declared type to read it off
-p := &x
-*p = 9                  // go-rs: cannot assign through a pointer to a non-composite value
+var w = W{3}
+var g = w.v             \/\/ a field read: the declaration does not name the type
+func bump() { p := &g; *p++ }   \/\/ go-rs: cannot assign through a pointer to a non-composite value
 ```
 
-`&x` on a scalar variable is the variable's own cell, but a variable is put in
-one only when its address is taken *and* its declaration shows it to be a
-scalar or an interface: a `var x T`, a parameter or named result of such a type
-(an `error` result is how `defer handler(&err)` rewrites it), or `:=` from
-a literal, a conversion, `len` / `cap`, another such variable, arithmetic over
-those, or a call whose declared results are scalar (a declared function or a
-native stdlib function: `n, err := strconv.Atoi(s)`). Anything else — the
-initializer is a field read, an index, a method call or a channel receive — is
-left as the value, as before: it works as a read-only copy of the pointee and
-`*p = v` is refused rather than answered. Typing the initializer needs the
-expression typing a full checker has. A `for` / `range` loop variable is not
-boxed either (Go 1.22 gives each iteration its own).
+`&x` on a scalar, pointer, interface, func or channel variable is the
+variable's own cell. A local whose address is taken always gets one. A package
+variable is put in a cell only when its declaration shows its type: a written
+type, or an initializer that is a literal, a conversion, `len` \/ `cap`, another
+such variable, or a call whose declared results are scalar.
 
 `&xs[i]` and `&s.f` are references to the element or field and need the
-container's static type to be known as a scalar slice, array or struct field.
-`&m[k]` is not addressable in Go either. A `**T` to a *pointer* variable and
-`(*[N]T)(s)` (a slice converted to a pointer to an array) are not modelled.
+container's static type to be known.
 
 ## A pointer nested inside a printed value prints as the value
 
@@ -497,24 +451,22 @@ goroutine therefore always counts as runnable: a program whose only other
 goroutines are blocked forever waits out its sleepers rather than reporting a
 deadlock, as Go does, but it burns a wakeup per millisecond while it does.
 
-## A method of a generic type is not told its type arguments
+## A generic function reached as a value is not told its type arguments
 
 ```go
-type Stack[T any] struct{ items []T }
-func (s *Stack[T]) Pop() T { var zero T; ...; return zero }   // go: 0     go-rs: <nil>
-var s Stack[int]
-fmt.Println(s.Pop())
+func zero[T any]() T { var z T; return z }
+f := zero[int]
+fmt.Println(f())                     // go: 0        go-rs: <nil>
+next, stop := iter.Pull(seq)         // after the sequence ends:
+v, ok := next()                      // go: 0 false  go-rs: <nil> false
 ```
 
-A generic *function* receives its type arguments at the call — the written
-ones, or those the arguments' static types fix — and its body's `T(x)`,
-`var z T` and `make([]T, n)` use them (`parity-scripts/generic_type_parameter_conversion.go`).
-A method of a generic type has no call-site arguments to read: the receiver's
-`T` would have to travel on the value, which is the `%T` gap two entries down.
-There `T(x)` is the identity and `var z T` is the nil that arithmetic and
-concatenation treat as the identity. A function reached through a function
-value (`f := Map[int, string]`) or a `go` / `defer` statement is likewise not
-told: its type parameters read as unknown.
+A generic function called by name receives its type arguments at the call, and
+a method of a generic type reads them off its receiver, where the literal that
+built the value recorded them (`host::STRUCT_TARGS`). A generic function called
+through a function value or by a `go` / `defer` statement, and `iter.Pull`'s
+vendored body, have neither source: `T(x)` is the identity there and `var z T`
+is the nil that arithmetic and concatenation treat as the identity.
 
 ## `%#v` of a nil pointer reached through an untyped value
 
@@ -662,187 +614,6 @@ to `0` at compile time. go-rs evaluates the negation at run time on an IEEE
 -z` prints `-0` in each). Closing it needs the same constant-evaluation pass the
 overflow diagnosis above wants.
 
-## `float32` precision is not tracked across a function boundary or a nested struct
-
-```go
-func id(v any) any { return v }
-var f float32 = 1.0 / 3.0
-fmt.Println(id(f))                    // go: 0.33333334     go-rs: 0.3333333432674408
-fmt.Println(outer{in: inner{f: f}})   // go: {{0.33333334}}  go-rs: {{0.3333333432674408}}
-```
-
-The *value* is right in both cases — the conversion rounded to `f32` — it is
-only rendered at 64-bit shortest precision.
-
-`float32` arithmetic and printing are otherwise correct: every operation runs at
-32-bit width (`GF32_ARITH`), and a statically-`float32` `fmt` argument is tagged
-with its width on the way in (`GF32_BOX`) so `fmt` renders the 32-bit shortest
-decimal. The tag is applied from the *static* type at the call site, so the two
-places the static type is gone are the two gaps: a value that has passed through
-an `any`/interface parameter, and a `float32` field one struct deeper than the
-argument's own type (the tag walks slices, maps and the argument struct's own
-fields, but does not recurse into a struct-typed field).
-
-Closing it needs the width to live on the value rather than at the call site —
-a `Value` variant. A fixed-size array solved the same erasure the other way, by
-stamping its written type on the heap object where the value is born and copying
-the tag along with it — which works there because an array is a heap object with
-a copy at every site, and does not transfer to a scalar held in `Value::Float`.
-
-## `uint64` loses its signedness through an `any` parameter
-
-```go
-var x uint64 = 1 << 63
-var a any = x
-fmt.Println(x)   // go: 9223372036854775808   go-rs: 9223372036854775808
-fmt.Println(a)   // go: 9223372036854775808   go-rs: -9223372036854775808
-```
-
-The same erasure, for the same reason. `uint64`, `uint` and `uintptr` share
-`Value::Int`'s 64-bit two's-complement bit pattern, so the operations that read
-the sign bit (`/`, `%`, `>>`, the ordered comparisons, the conversion to a
-float) are emitted unsigned from the static type, and a `fmt` argument is
-tagged with its signedness on the way in (`GU64_BOX`) so it prints unsigned —
-including through slice elements, map values and struct fields. The tag is
-applied from the static type at the call site, so a value that has passed
-through an `any`/interface parameter has no width left to read. It wants the
-same `Value` variant the `float32` gap above does.
-
-## Two interfaces holding two *integer widths* compare equal
-
-```go
-var x any = 97
-var y any = int64(97)
-fmt.Println(x == y)                 // go: false   go-rs: true
-
-var b any = byte(97)
-var r any = rune(97)
-fmt.Println(b == r)                 // go: false   go-rs: true
-```
-
-Go decides interface equality by dynamic type before value, so two interfaces
-holding different types are never equal however the numbers line up. That rule
-is implemented — `iface_eq` (`src/host.rs`) compares `go_type_name` before the
-value, and the compiler routes an `==`/`!=` with an interface-typed operand to
-`GIFACE_EQ` rather than emitting the native op. It decides every crossing go-rs
-can see at run time when an operand is a variable of interface type:
-`var x any = 1; x == any("1")` is false, so is the same against `any(1.0)`,
-so are two struct types with the same field, and an interface holding a *typed*
-nil (a nil slice or map) is not equal to `nil`. The gates are
-`parity-scripts/iface_equality.go`, `tests/iface_equality.rs`, and shape 38 of
-the fuzzer.
-
-What is left is the crossing the values cannot show. `int`, `int8`…`int64`,
-`uint`…`uint64`, `byte` and `rune` are all one `Value::Int`, and
-`go_type_name` names every one of them `int`, so two of different width look
-like the same dynamic type and are compared by value.
-
-The same crossing shows as a **map key**, and only that crossing now:
-
-```go
-m := map[any]string{}
-m[1] = "int"
-m[int64(1)] = "int64"
-fmt.Println(len(m))                 // go: 2   go-rs: 1
-```
-
-`key_eq` (`src/host.rs`) partitions keys into nil, string, bool, integer and
-float, so `map[any]V` keeps a `"1"`, a `true`, a `nil`, a `1` and a `1.0` apart.
-It could not do the integer/float half until the *compiler* stopped letting an
-untyped constant reach a float destination as a `Value::Int`
-(`Compiler::emit_map_key` and the argument, field, element, `append` and channel
--send conversions beside it). Two integer widths remain one key, for the same
-reason two of them compare equal above: the width is in the static type.
-
-Closing it needs the Go type on the value, which is a representation change,
-and it is the *same* one the `float32` and `uint64` entries above want — all
-three are "the static type at the conversion, readable at run time".
-
-**Re-assessed after the pointer object landed, and it is materially more
-tractable than this entry used to claim.** Two of the three obstacles are gone:
-
-- The box already exists. `HostObj::Named { ty, inner }` carries a type name
-  beside a value, with `unname` to read through it, and `GNAMED_BOX` emits it —
-  today only at a `fmt` argument position.
-- The conversion site now exists. The entry said `var x any = 1` compiles to
-  `LoadInt(1); SetVar(0)` with nowhere to hook. It no longer does: every binding
-  site was routed through `Compiler::emit_typed` when untyped constants were
-  taught to convert to a float destination — a var, an argument, a struct field,
-  a container element, a channel send, a map key. `is_iface_ty` is already there
-  to test the destination.
-- The pointer object is the worked example that the readers are few, not 74. A
-  `Ptr` needed resolving at eight sites, because it can only appear where a
-  pointer can. A `Named` int is the same: valid Go requires a type assertion
-  before any arithmetic on an interface value, so the box reaches only the
-  interface operations — `go_type_name`, `iface_eq`, `key_eq` / `map_key`, the
-  assertion and type switch, and printing.
-
-What is left is real work rather than a blocker: `key_eq` and `map_key` must
-carry the name (a boxed key and a plain one of the same number are otherwise two
-keys), and the unbox has to happen at every assertion. It wants its own change
-with the full fuzz behind it, not a corner of another one.
-
-What makes it *feasible* rather than impossible is that valid Go requires a type
-assertion or a type switch before any arithmetic on an interface value, so the
-box can never reach a native fusevm arithmetic op. The one exception was `==`
-and `!=`, which used to be emitted as `Op::NumEq`/`Op::StrEq` — and that is the
-site `GIFACE_EQ` now owns.
-
-## Two interfaces holding a slice, map or func do not panic
-
-```go
-var a any = []int{1}
-var b any = []int{1}
-fmt.Println(a == b)
-// go:    panic: runtime error: comparing uncomparable type []int
-// go-rs: true
-```
-
-Go's `==` on interfaces is defined only when the dynamic type is comparable, and
-panics at run time when it is not. go-rs compares the two structurally and
-answers instead. `iface_eq` gets the dynamic *type* right here — both are
-`[]int` — so what is missing is the comparability table that says a slice, a map
-and a func have no `==`, which is the same static-type knowledge the entry above
-wants on the value.
-
-## Two `any(…)` conversions compare by value, not by dynamic type
-
-```go
-fmt.Println(any(1) == any("1"))     // go: false   go-rs: true
-fmt.Println(any(1) != any("1"))     // go: true    go-rs: false
-fmt.Println(any(1) == any(1.0))     // go: false   go-rs: true
-a, b := any(1), any("1")
-fmt.Println(a == b)                 // go: false   go-rs: true
-```
-
-Measured at go-rs 0.1.14 against go1.27.2. The same comparison with one side a
-declared interface variable is right (`var x any = 1; x == any("1")` is false,
-`any(true) == any(1)` is false), so the `GIFACE_EQ` routing in the entry above
-is missing only where *both* operands are conversion expressions, or variables
-whose interface type comes from one through `:=`. The integer/string pair then
-compares `1` with `"1"` as equal values.
-
-## A type assertion or type switch to a slice or map type ignores the element type
-
-```go
-var v any = []string{"a"}
-s, ok := v.([]int)
-fmt.Println(s, ok)                  // go: [] false   go-rs: [a] true
-var m any = map[string]int{}
-_, ok = m.(map[string]string)
-fmt.Println(ok)                     // go: false      go-rs: true
-switch v.(type) {
-case []int:    fmt.Println("[]int") // go-rs takes this case
-case []string: fmt.Println("[]string") // go takes this one
-}
-```
-
-Measured at go-rs 0.1.14 against go1.27.2. A `[]T` assertion succeeds on a slice
-of another element type (`[]string` as `[]int` and `[]int` as `[]string` both
-report `ok`), and a `map[K]V` assertion on a map of another value type, so a failed `comma-ok`
-check reports success and hands back the wrong-typed value, and a type switch
-takes the first slice (or map) case whatever its element type.
-
 ## Rebinding through a pointer to a slice that escapes the function
 
 ```go
@@ -866,7 +637,7 @@ to a `go` / `defer` call — still writes only the pointer, and `s` keeps its ol
 value. So does a second pointer to the same variable: `p1, p2 := &s, &s` and
 `*p1 = …` leaves `*p2` on the old slice. Closing these needs `&s` to address
 the variable's storage rather than the slice object — the same change the
-scalar `&x` entry above wants. `container/heap` is not affected: a
+package-variable `&x` entry above wants. `container/heap` is not affected: a
 `*IntHeap` enters `heap.Interface` as a `*T` box around the pointer itself, so
 `Push` / `Pop` retarget the same pointer the program holds
 (`parity-scripts/defined_slice_pointer_iface.go`); only a `pq` *variable*
@@ -945,52 +716,20 @@ type), so the one format path has to accept `%w` and render it as `%v`. Keeping
 `Errorf` correct is worth more than rejecting a verb that is only ever written
 inside it. Separating them means giving `Errorf` its own formatter entry point.
 
-## The zero value of a type parameter is `nil` in a generic type's method and in `iter.Pull`
-
-```go
-func (s *Stack[T]) Pop() T { var zero T; if len(s.items) == 0 { return zero }; ... }
-fmt.Println(s.Pop())                 // go: 0        go-rs: <nil>
-next, stop := iter.Pull(seq)         // after the sequence ends:
-v, ok := next()                      // go: 0 false  go-rs: <nil> false
-```
-
-In a generic *function* the zero value follows the call site's type argument.
-Where none reaches the body (a method of a generic type, a function called
-through a function value or by `go` / `defer`, `iter.Pull`'s vendored body) the
-zero is the nil that arithmetic and string concatenation treat as the identity,
-which prints as `<nil>`. See the entry above on methods of a generic type.
-
-## `%T` of an instantiated generic type omits its type arguments
+## A written generic type is erased to its bare name
 
 ```go
 type Pair[K comparable, V any] struct{ Key K; Val V }
-fmt.Printf("%T\n", Pair[string, int]{"a", 1})   // go: main.Pair[string,int]
-                                                // go-rs: main.Pair
+fmt.Printf("%T\n", []Pair[string, int]{})   // go: []main.Pair[string,int]
+                                            // go-rs: []main.Pair
+var v any = &Node[float64]{}
+_, ok := v.(*Node[int])                     // go: false   go-rs: true
 ```
 
-Type parameters are erased: one `Pair` struct type serves every
-instantiation, and its run-time name is what method dispatch, type switches
-and the struct copy plan are keyed by. Naming the instantiation means carrying
-the type arguments on the value — known at a composite literal outside a
-generic body, but only as type parameters inside one — and stripping them
-wherever the erased name is the key.
-
-## A rune constant reaching a type parameter or an `any` element is an `int`
-
-```go
-func show[T any](v T) { fmt.Printf("%T\n", v) }
-show('a')                          // go: int32   go-rs: int
-fmt.Printf("%T\n", []any{'a'}[0])  // go: int32   go-rs: int
-```
-
-A rune literal is its own token and expression (`Expr::Rune`), so a variable it
-initializes — directly or through constant arithmetic on it — is typed
-`int32`, and `%T` of the literal itself names `int32`. What still loses the
-default type is an untyped rune constant that reaches a type parameter or an
-`any` element: go-rs boxes those by run-time value, and `%T` of any integer
-there is `int` — `show(int8(1))` prints `int` too, the gap `## Two interfaces
-holding two *integer widths* compare equal` describes.
-
+A generic *value* carries its type arguments, so `%T` and `%#v` of one name
+them. A written type does not: the parser drops the bracketed arguments, so a
+slice of an instantiation is named without them, and an assertion or type
+switch cannot tell two instantiations of one type apart.
 
 ## There is no type checker, so most type and scope errors build
 

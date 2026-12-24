@@ -169,9 +169,7 @@ fn elem_of_type(ty: &str) -> Option<String> {
     if let Some(t) = ty.strip_prefix("[]") {
         return Some(t.to_string());
     }
-    ty.strip_prefix("map[")
-        .and_then(|t| t.split_once(']'))
-        .map(|(_, v)| v.to_string())
+    map_split(ty).map(|(_, v)| v.to_string())
 }
 
 /// The [`host::f32_op`] code for an arithmetic operator, or `None` for the ones
@@ -250,6 +248,9 @@ struct LambdaInfo {
     /// turned `for j := range jobs` on a captured channel into a range over the
     /// channel handle's integer id.
     capture_types: Vec<String>,
+    /// Aligned with `captures`: the pointer type of a captured pointer, which
+    /// `capture_types` names only by its pointee.
+    capture_ptr_types: Vec<Option<String>>,
 }
 
 /// A lexical scope inside a subroutine: local/parameter name → frame slot.
@@ -351,6 +352,8 @@ struct Compiler {
     structs: HashSet<String>,
     /// Each struct type's fields, in declaration order: `(name, type)`.
     struct_fields: HashMap<String, Vec<(String, String)>>,
+    /// Each generic struct type's parameter names.
+    struct_tparams: HashMap<String, Vec<String>>,
     /// Method arities keyed by `(receiver type, method name)`.
     methods: HashMap<(String, String), usize>,
     /// `(type, method)` for every method declared with a value receiver — the
@@ -487,6 +490,10 @@ struct Compiler {
     /// This function's scalar locals whose address is taken (`&n`). Each is
     /// boxed in a cell, and the cell *is* the pointer `&n` evaluates to.
     addr_cells: HashSet<String>,
+    /// The members of `addr_cells` whose declaration does not show their type
+    /// (`x := w.v`, a range variable): `&x` is the cell only once the declared
+    /// type turns out to be one a cell addresses ([`Self::is_addr_cell`]).
+    addr_untyped: HashSet<String>,
     /// Package-level scalars whose address is taken anywhere in the program.
     global_addr_cells: HashSet<String>,
     /// Set while the `yield` closure of a range-over-func loop is emitted: it
@@ -783,6 +790,80 @@ fn addr_taken_names(body: &[Stmt]) -> HashSet<String> {
         walk_stmt_exprs(s, &mut |e| ex(e, &mut out));
     }
     out
+}
+
+/// Add to `out` the locals `s` declares by `:=` or `range` from an expression
+/// that is not itself a composite literal or `make`.
+fn collect_untyped_locals(s: &Stmt, out: &mut HashSet<String>) {
+    let mut all = |b: &[Stmt]| b.iter().for_each(|s| collect_untyped_locals(s, out));
+    match s {
+        Stmt::Short { names, values, .. } => {
+            let composite = |e: &Expr| {
+                matches!(
+                    e,
+                    Expr::StructLit { .. }
+                        | Expr::SliceLit { .. }
+                        | Expr::MapLit { .. }
+                        | Expr::Make { .. }
+                )
+            };
+            let paired = names.len() == values.len();
+            for (i, n) in names.iter().enumerate() {
+                if !paired || !composite(&values[i]) {
+                    out.insert(n.clone());
+                }
+            }
+        }
+        Stmt::ForRange {
+            key,
+            val,
+            define,
+            body,
+            ..
+        } => {
+            all(body);
+            if *define {
+                out.extend(key.iter().chain(val).cloned());
+            }
+        }
+        Stmt::If {
+            init, then, els, ..
+        } => {
+            all(then);
+            all(els);
+            if let Some(i) = init {
+                collect_untyped_locals(i, out);
+            }
+        }
+        Stmt::For { init, body, .. } => {
+            all(body);
+            if let Some(i) = init {
+                collect_untyped_locals(i, out);
+            }
+        }
+        Stmt::Block(b) => all(b),
+        Stmt::Switch {
+            init,
+            cases,
+            default,
+            ..
+        } => {
+            cases.iter().for_each(|c| all(&c.body));
+            default.iter().for_each(|d| all(d));
+            if let Some(i) = init {
+                collect_untyped_locals(i, out);
+            }
+        }
+        Stmt::TypeSwitch { cases, default, .. } => {
+            cases.iter().for_each(|c| all(&c.body));
+            default.iter().for_each(|d| all(d));
+        }
+        Stmt::Select { cases, default, .. } => {
+            cases.iter().for_each(|c| all(&c.body));
+            default.iter().for_each(|d| all(d));
+        }
+        _ => {}
+    }
 }
 
 /// Names introduced as loop variables (a `for … := …` init or `for … range`),
@@ -1742,12 +1823,35 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         .entry("fmt.Stringer".to_string())
         .or_insert_with(|| vec![method_sig("String", 0, &["string".to_string()])]);
 
+    // `type Value any` / `type Shape Drawable` — a type defined over an
+    // interface is an interface with the same method set.
+    let mut iface_defined: Vec<String> = Vec::new();
+    for _ in 0..prog.defined.len() {
+        let before = iface_defined.len();
+        for (name, base) in &prog.defined {
+            let over_iface = matches!(base.as_str(), "any" | "interface{}" | "error")
+                || iface_methods.contains_key(base)
+                || prog.interfaces.iter().any(|i| i.name == *base)
+                || iface_defined.contains(base);
+            if over_iface && !iface_defined.contains(name) {
+                if let Some(ms) = iface_methods.get(base).cloned() {
+                    iface_methods.insert(name.clone(), ms);
+                }
+                iface_defined.push(name.clone());
+            }
+        }
+        if iface_defined.len() == before {
+            break;
+        }
+    }
+
     // Every interface name usable as an identity conversion, plus the two
     // predeclared ones (`error` and `any`/`interface{}`) a program never declares.
     let mut iface_names: HashSet<String> = prog.interfaces.iter().map(|i| i.name.clone()).collect();
     iface_names.insert("error".into());
     iface_names.insert("any".into());
     iface_names.insert("fmt.Stringer".into());
+    iface_names.extend(iface_defined.iter().cloned());
 
     let has_ffi = body_has_ffi(&prog.main) || prog.funcs.iter().any(|f| body_has_ffi(&f.body));
     // Package-level names: variables/constants declared at the top level of
@@ -1863,6 +1967,12 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         globals,
         structs,
         struct_fields,
+        struct_tparams: prog
+            .types
+            .iter()
+            .filter(|t| !t.type_params.is_empty())
+            .map(|t| (t.name.clone(), t.type_params.clone()))
+            .collect(),
         methods,
         value_recv_methods,
         ptr_struct_vars: HashSet::new(),
@@ -1874,7 +1984,12 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         method_param_tys,
         iface_methods,
         iface_names,
-        defined_types: prog.defined.iter().cloned().collect(),
+        defined_types: prog
+            .defined
+            .iter()
+            .filter(|(n, _)| !iface_defined.contains(n))
+            .cloned()
+            .collect(),
         loops: Vec::new(),
         main_exits: Vec::new(),
         labels: HashMap::new(),
@@ -1899,6 +2014,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         boxed: HashSet::new(),
         global_cells: HashSet::new(),
         addr_cells: HashSet::new(),
+        addr_untyped: HashSet::new(),
         global_addr_cells: HashSet::new(),
         ptr_types: HashMap::new(),
         escape: crate::escape::Escape::analyze(prog),
@@ -1968,7 +2084,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         .cloned()
         .collect();
     c.global_cells.extend(c.global_addr_cells.iter().cloned());
-    c.addr_cells = c.addr_scalar_vars(&[], &prog.main);
+    (c.addr_cells, c.addr_untyped) = c.addr_scalar_vars(&[], &prog.main);
     c.stack_slices = c.escape.non_escaping(&[], &[], &prog.main, true);
     c.boxed.extend(c.addr_cells.iter().cloned());
     c.boxed.extend(c.global_cells.iter().cloned());
@@ -2159,7 +2275,7 @@ impl Compiler {
         } else {
             analysis_params.clone()
         };
-        self.addr_cells = self.addr_scalar_vars(&addr_params, &f.body);
+        (self.addr_cells, self.addr_untyped) = self.addr_scalar_vars(&addr_params, &f.body);
         self.boxed.extend(self.addr_cells.iter().cloned());
 
         // Prologue: pop args into their slots. The last argument is on top of
@@ -2169,37 +2285,36 @@ impl Compiler {
         }
         self.box_params(&real_params);
 
-        // Bind the named results to their zero values (boxed when captured).
-        for (name, ty) in f.result_names.iter().zip(&f.results) {
-            if name.is_empty() {
-                continue;
-            }
-            if self.structs.contains(&base_type(ty)) {
-                self.struct_lit(&base_type(ty), &[])?;
-            } else {
-                self.emit_zero(ty, f.line);
-            }
-            self.types.insert(name.clone(), numtype_of_ty(ty));
-            self.decl_types.insert(name.clone(), base_type(ty));
-            self.emit_declare(name, f.line);
-        }
-
         // A generic function (or a method of a generic type) binds the type
         // arguments its caller resolved into locals `$T_<param>`.
         self.cur_tparams = f.type_params.clone();
         if !f.type_params.is_empty() {
             for (i, tp) in f.type_params.iter().enumerate() {
-                self.b.emit(Op::LoadInt(i as i64), f.line);
-                self.b.emit(Op::CallBuiltin(host::GTARG, 1), f.line);
+                match &f.receiver {
+                    // A method's come from the receiver, which recorded the
+                    // arguments it was instantiated with.
+                    Some(r) => {
+                        self.emit_get(&r.name, f.line);
+                        self.b.emit(Op::LoadInt(i as i64), f.line);
+                        self.b.emit(Op::CallBuiltin(host::GRECV_TARG, 2), f.line);
+                    }
+                    None => {
+                        self.b.emit(Op::LoadInt(i as i64), f.line);
+                        self.b.emit(Op::CallBuiltin(host::GTARG, 1), f.line);
+                    }
+                }
                 let v = format!("$T_{tp}");
                 self.types.insert(v.clone(), NumType::Str);
                 self.decl_types.insert(v.clone(), "string".to_string());
                 self.emit_declare(&v, f.line);
             }
-            self.b.emit(Op::LoadInt(-1), f.line);
-            self.b.emit(Op::CallBuiltin(host::GTARG, 1), f.line);
-            self.b.emit(Op::Pop, f.line);
+            if f.receiver.is_none() {
+                self.b.emit(Op::LoadInt(-1), f.line);
+                self.b.emit(Op::CallBuiltin(host::GTARG, 1), f.line);
+                self.b.emit(Op::Pop, f.line);
+            }
         }
+        self.bind_named_results(&f.results, &f.result_names, f.line)?;
 
         self.fn_has_defer = body_has_defer(&f.body);
         self.panic_jumps.clear();
@@ -2277,7 +2392,12 @@ impl Compiler {
             .iter()
             .map(|c| self.decl_types.get(c).cloned().unwrap_or_default())
             .collect();
+        let capture_ptr_types = captures
+            .iter()
+            .map(|c| self.ptr_types.get(c).cloned())
+            .collect();
         self.lambdas.push(LambdaInfo {
+            capture_ptr_types,
             tparams: self.cur_tparams.clone(),
             stack_slices: self.stack_slices.clone(),
             params: params.to_vec(),
@@ -2724,6 +2844,7 @@ impl Compiler {
         let results = self.lambdas[id].results.clone();
         let result_names = self.lambdas[id].result_names.clone();
         self.cur_tparams = self.lambdas[id].tparams.clone();
+        self.fn_results = results.clone();
         {
             let (ps, rn, b) = (
                 self.lambdas[id].params.clone(),
@@ -2758,6 +2879,11 @@ impl Compiler {
                 self.decl_types.insert(name.clone(), ty.clone());
             }
         }
+        for (name, ty) in captures.iter().zip(&self.lambdas[id].capture_ptr_types) {
+            if let Some(ty) = ty {
+                self.ptr_types.insert(name.clone(), ty.clone());
+            }
+        }
         let variadic = self.lambdas[id].variadic;
         let mut slot = 1u16; // slot 0 reserved for the closure ("self")
         for (n, p) in params.iter().enumerate() {
@@ -2770,6 +2896,9 @@ impl Compiler {
                 base_type(&p.ty)
             };
             self.types.insert(p.name.clone(), numtype_of_ty(&ty));
+            if p.ty.starts_with('*') {
+                self.ptr_types.insert(p.name.clone(), p.ty.clone());
+            }
             self.decl_types.insert(p.name.clone(), ty);
             slot += 1;
         }
@@ -2810,7 +2939,7 @@ impl Compiler {
         } else {
             analysis_params.clone()
         };
-        self.addr_cells = self.addr_scalar_vars(&addr_params, &body);
+        (self.addr_cells, self.addr_untyped) = self.addr_scalar_vars(&addr_params, &body);
         self.boxed.extend(self.addr_cells.iter().cloned());
         let addr_captures = self.lambdas[id].addr_captures.clone();
         self.addr_cells.extend(
@@ -2828,20 +2957,7 @@ impl Compiler {
         }
         self.box_params(&params);
 
-        // Bind the named results to their zero values (boxed when captured).
-        for (name, ty) in result_names.iter().zip(&results) {
-            if name.is_empty() {
-                continue;
-            }
-            if self.structs.contains(&base_type(ty)) {
-                self.struct_lit(&base_type(ty), &[])?;
-            } else {
-                self.emit_zero(ty, 0);
-            }
-            self.types.insert(name.clone(), numtype_of_ty(ty));
-            self.decl_types.insert(name.clone(), base_type(ty));
-            self.emit_declare(name, 0);
-        }
+        self.bind_named_results(&results, &result_names, 0)?;
 
         self.fn_has_defer = body_has_defer(&body);
         let saved_panic_jumps = std::mem::take(&mut self.panic_jumps);
@@ -2862,6 +2978,7 @@ impl Compiler {
         }
         self.emit_panic_epilogue(&results, 0);
 
+        self.fn_results = Vec::new();
         self.named_results = Vec::new();
         self.panic_jumps = saved_panic_jumps;
         self.boxed = saved_boxed;
@@ -2871,6 +2988,33 @@ impl Compiler {
         self.scope = None;
         self.active_captures.clear();
         self.active_cell_captures.clear();
+        Ok(())
+    }
+
+    /// Bind the named results to their zero values (boxed when captured). A
+    /// generic function's type arguments must be bound first.
+    fn bind_named_results(
+        &mut self,
+        results: &[String],
+        names: &[String],
+        line: u32,
+    ) -> Result<(), String> {
+        for (name, ty) in names.iter().zip(results) {
+            if name.is_empty() {
+                continue;
+            }
+            if self.structs.contains(ty) {
+                self.struct_lit(ty, &[])?;
+            } else {
+                self.emit_zero(ty, line);
+            }
+            if ty.starts_with('*') {
+                self.ptr_types.insert(name.clone(), ty.clone());
+            }
+            self.types.insert(name.clone(), numtype_of_ty(ty));
+            self.decl_types.insert(name.clone(), base_type(ty));
+            self.emit_declare(name, line);
+        }
         Ok(())
     }
 
@@ -3282,10 +3426,44 @@ impl Compiler {
     /// argument of the enclosing generic function's own type parameter forwards
     /// that parameter's run-time binding.
     fn emit_targs(&mut self, name: &str, args: &[Expr], explicit: Option<&[String]>, line: u32) {
-        let Some(g) = self.generic_fns.get(name) else {
+        let Some(bound) = self.bind_targs(name, args, explicit) else {
             return;
         };
-        let (tparams, param_tys, variadic) = (g.tparams.clone(), g.param_tys.clone(), g.variadic);
+        self.emit_targ_names(&bound, line);
+        self.b
+            .emit(Op::CallBuiltin(host::GSET_TARGS, bound.len() as u8), line);
+        self.b.emit(Op::Pop, line);
+    }
+
+    /// Push each type argument's name: a type parameter of the enclosing
+    /// generic function forwards its own run-time binding, and an argument
+    /// nothing fixed is the empty name.
+    fn emit_targ_names(&mut self, bound: &[Option<String>], line: u32) {
+        for b in bound {
+            match b {
+                Some(t) if self.cur_tparams.contains(t) => {
+                    self.emit_get(&format!("$T_{t}"), line);
+                }
+                t => {
+                    let name = t.as_deref().map(canonical_ty).unwrap_or_default();
+                    let c = self.b.add_constant(Value::str(name));
+                    self.b.emit(Op::LoadConst(c), line);
+                }
+            }
+        }
+    }
+
+    /// The type arguments of a call to the generic function `name`, aligned
+    /// with its type parameters: the written ones, else those the arguments'
+    /// static types fix. `None` when `name` is not generic.
+    fn bind_targs(
+        &self,
+        name: &str,
+        args: &[Expr],
+        explicit: Option<&[String]>,
+    ) -> Option<Vec<Option<String>>> {
+        let g = self.generic_fns.get(name)?;
+        let (tparams, param_tys, variadic) = (&g.tparams, &g.param_tys, g.variadic);
         let mut bound: Vec<Option<String>> = vec![None; tparams.len()];
         for (slot, ty) in bound.iter_mut().zip(explicit.unwrap_or_default()) {
             *slot = Some(ty.clone());
@@ -3314,33 +3492,48 @@ impl Compiler {
                     (1, Expr::Str(_)) => "string".to_string(),
                     (1, Expr::Bool(_)) => "bool".to_string(),
                     (1, _) => continue,
-                    _ => self.type_name(a),
+                    _ => self.static_ptr_ty(a).unwrap_or_else(|| self.type_name(a)),
                 };
                 if aty.is_empty() {
                     continue;
                 }
-                unify_type(&pty, &aty, &tparams, &mut bound);
+                // `func(T) U` against a function value of a defined type.
+                let aty = match pty.starts_with(|c: char| !c.is_alphanumeric())
+                    || is_composite_ty(&pty)
+                {
+                    true => self.underlying(&aty),
+                    false => aty,
+                };
+                unify_type(&pty, &aty, tparams, &mut bound);
             }
         }
-        for b in &bound {
-            match b {
-                Some(t) if self.cur_tparams.contains(t) => {
-                    self.emit_get(&format!("$T_{t}"), line);
-                }
-                Some(t) => {
-                    let u = self.underlying(&base_type(t));
-                    let c = self.b.add_constant(Value::str(u));
-                    self.b.emit(Op::LoadConst(c), line);
-                }
-                None => {
-                    let c = self.b.add_constant(Value::str(String::new()));
-                    self.b.emit(Op::LoadConst(c), line);
-                }
-            }
-        }
-        self.b
-            .emit(Op::CallBuiltin(host::GSET_TARGS, tparams.len() as u8), line);
-        self.b.emit(Op::Pop, line);
+        Some(bound)
+    }
+
+    /// The declared results `results` of the generic function `name`, with its
+    /// type parameters replaced by what this call binds them to.
+    fn instantiate_results(
+        &self,
+        name: &str,
+        results: &[String],
+        args: &[Expr],
+        explicit: Option<&[String]>,
+    ) -> Vec<String> {
+        let (Some(bound), Some(g)) = (
+            self.bind_targs(name, args, explicit),
+            self.generic_fns.get(name),
+        ) else {
+            return results.to_vec();
+        };
+        results
+            .iter()
+            .map(|r| {
+                map_type_words(r, |w| {
+                    let i = g.tparams.iter().position(|t| t == w)?;
+                    bound[i].clone()
+                })
+            })
+            .collect()
     }
 
     /// Lower `&x` / `&s.f` / `&a[i]` when the operand is a scalar: the pointer
@@ -3353,7 +3546,10 @@ impl Compiler {
                 self.emit_get_raw(n, 0);
                 Ok(true)
             }
-            Expr::Selector { recv, field } if self.is_scalar_ty(&self.field_ty(recv, field)) => {
+            Expr::Selector { recv, field }
+                if self.is_scalar_ty(&self.field_ty(recv, field))
+                    || self.is_ref_word_ty(&self.field_ty(recv, field)) =>
+            {
                 self.expr(recv)?;
                 let c = self.b.add_constant(Value::str(field.clone()));
                 self.b.emit(Op::LoadConst(c), 0);
@@ -3365,7 +3561,7 @@ impl Compiler {
                 let elem = array_elem_ty(&container)
                     .or_else(|| container.strip_prefix("[]"))
                     .unwrap_or("");
-                if elem.is_empty() || !self.is_scalar_ty(elem) {
+                if elem.is_empty() || !(self.is_scalar_ty(elem) || self.is_ref_word_ty(elem)) {
                     return Ok(false);
                 }
                 self.expr(recv)?;
@@ -3428,7 +3624,19 @@ impl Compiler {
     /// variable cannot be that handle — `*errp = err` through `&err` must
     /// rebind the variable, not overwrite the error it held.
     fn is_addr_cell_ty(&self, ty: &str) -> bool {
-        self.is_scalar_ty(ty) || (!ty.starts_with('*') && self.is_iface_ty(ty))
+        self.is_scalar_ty(ty) || self.is_ref_word_ty(ty)
+    }
+
+    /// Whether a variable of type `ty` holds one handle that assignment
+    /// replaces — a pointer, an interface, a func or a channel. A pointer to
+    /// such a variable (`**T`, `*error`, `*func()`) addresses the variable, not
+    /// the object its current handle names.
+    fn is_ref_word_ty(&self, ty: &str) -> bool {
+        if ty.starts_with('*') || self.is_iface_ty(ty) {
+            return true;
+        }
+        let under = self.underlying(ty);
+        under.starts_with("func") || under.starts_with("chan ")
     }
 
     /// The names of `params` and of the locals declared in `body` (not inside
@@ -3568,6 +3776,9 @@ impl Compiler {
     fn evident_scalar(&self, e: &Expr, known: &HashSet<String>) -> bool {
         match e {
             Expr::Int(_) | Expr::Rune(_) | Expr::Float(..) | Expr::Str(_) | Expr::Bool(_) => true,
+            // `p := &T{}` / `f := func() {}`: one handle, as a scalar is one
+            // word ([`Self::is_ref_word_ty`]).
+            Expr::Unary { op: UnOp::Addr, .. } | Expr::FuncLit { .. } => true,
             Expr::Ident(n) => known.contains(n),
             Expr::Unary {
                 op: UnOp::Neg | UnOp::Not | UnOp::BitNot,
@@ -3588,20 +3799,47 @@ impl Compiler {
     /// The scalar locals of a function whose address is taken: each lives in a
     /// cell, which is the pointer `&x` hands out. A loop variable is given a
     /// fresh cell per iteration, as Go 1.22 gives it a fresh variable.
-    fn addr_scalar_vars(&self, params: &[Param], body: &[Stmt]) -> HashSet<String> {
-        let taken = addr_taken_names(body);
+    ///
+    /// The second set holds the members whose declaration does not say what
+    /// they are; see [`Self::addr_untyped`].
+    fn addr_scalar_vars(
+        &self,
+        params: &[Param],
+        body: &[Stmt],
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut taken = addr_taken_names(body);
         if taken.is_empty() {
-            return HashSet::new();
+            return (HashSet::new(), HashSet::new());
         }
         let decls = self.scalar_decls(params, body);
-        taken.into_iter().filter(|n| decls.contains(n)).collect()
+        let mut untyped = HashSet::new();
+        for s in body {
+            collect_untyped_locals(s, &mut untyped);
+        }
+        untyped.retain(|n| taken.contains(n) && !decls.contains(n));
+        taken.retain(|n| decls.contains(n) || untyped.contains(n));
+        (taken, untyped)
     }
 
     /// Whether `&name` is the variable's own cell: a scalar local or global
     /// whose address the program takes.
     fn is_addr_cell(&self, name: &str) -> bool {
-        (self.addr_cells.contains(name) && self.is_boxed(name))
+        (self.addr_cells.contains(name)
+            && self.is_boxed(name)
+            && (!self.addr_untyped.contains(name) || self.declared_cell_ty(name)))
             || (self.global_addr_cells.contains(name) && self.is_global_here(name))
+    }
+
+    /// Whether the type recorded at `name`'s declaration is one a cell
+    /// addresses ([`Self::is_addr_cell_ty`]).
+    fn declared_cell_ty(&self, name: &str) -> bool {
+        if self.ptr_types.get(name).is_some_and(|t| t.starts_with('*')) {
+            return true;
+        }
+        match self.decl_types.get(name) {
+            Some(t) if !t.is_empty() => self.is_addr_cell_ty(t),
+            _ => self.types.get(name).is_some_and(|t| *t != NumType::Unknown),
+        }
     }
 
     /// Whether `name` is captured by reference in the current function — a boxed
@@ -3762,6 +4000,10 @@ impl Compiler {
                 let is_pointer = ty.as_ref().is_some_and(|t| t.starts_with('*'));
                 if let (true, Some(t)) = (is_pointer, ty) {
                     self.ptr_types.insert(name.clone(), t.clone());
+                } else if let (None, Some(t)) =
+                    (ty, init.as_ref().and_then(|e| self.static_ptr_ty(e)))
+                {
+                    self.ptr_types.insert(name.clone(), t);
                 }
                 match init {
                     // `var x float64 = 3` stores a float, not the raw integer
@@ -3827,21 +4069,7 @@ impl Compiler {
                 // A name bound to `&x` or to a call whose result is a pointer
                 // holds a pointer: returning or passing it must not copy.
                 for (n, v) in names.iter().zip(values) {
-                    let ptr = match v {
-                        Expr::Unary {
-                            op: UnOp::Addr,
-                            rhs,
-                        } => Some(format!("*{}", self.pointee_ty(rhs))),
-                        Expr::Call { .. } => self
-                            .call_result_types(v)
-                            .first()
-                            .filter(|t| t.starts_with('*'))
-                            .cloned(),
-                        // `p := x.(*T)` (and the comma-ok form's value).
-                        Expr::TypeAssert { ty, .. } if ty.starts_with('*') => Some(ty.clone()),
-                        _ => None,
-                    };
-                    match ptr {
+                    match self.static_ptr_ty(v) {
                         Some(t) => {
                             self.ptr_types.insert(n.clone(), t);
                         }
@@ -3983,6 +4211,16 @@ impl Compiler {
                 // Every expression leaves exactly one value; a bare expression
                 // statement discards it.
                 self.b.emit(Op::Pop, 0);
+            }
+            Stmt::Return(vals, line)
+                if self.scope.is_some()
+                    && vals.len() == 1
+                    && self.fn_results.len() >= 2
+                    && self.call_result_count(&vals[0]) == Some(self.fn_results.len())
+                    && self.forward_converts(&vals[0], &self.fn_results) =>
+            {
+                let spilled = self.spill_tuple(&vals[0], self.fn_results.len(), *line)?;
+                self.stmt(&Stmt::Return(spilled, *line))?;
             }
             Stmt::Return(vals, line) => match self.scope {
                 // A named-result function: `return e…` assigns the named results
@@ -4526,6 +4764,8 @@ impl Compiler {
         self.b.emit(Op::CallBuiltin(host::GTYPETAG, 1), line);
         self.types.insert(tag.clone(), NumType::Str);
         self.emit_set(&tag, line);
+        // Read before a clause rebinds the name (`switch v := v.(type)`).
+        let switched_ty = self.type_name(expr);
 
         self.loops.push(LoopScope {
             is_switch: true,
@@ -4561,8 +4801,9 @@ impl Compiler {
                 self.types.insert(name.clone(), NumType::Unknown);
                 let bound_ty = match case.types.as_slice() {
                     [only] => only.clone(),
-                    _ => String::new(),
+                    _ => switched_ty.clone(),
                 };
+                self.ptr_types.remove(name);
                 // Bound at one concrete type, the value leaves its box.
                 if self.iface_of(&bound_ty).is_none() && !self.runtime_tag(&bound_ty).is_empty() {
                     self.b.emit(Op::CallBuiltin(host::GUNNAME, 1), line);
@@ -4590,6 +4831,9 @@ impl Compiler {
             if let Some(name) = bind {
                 self.emit_get(&val, line);
                 self.types.insert(name.clone(), NumType::Unknown);
+                // `default` keeps the switched expression's own type.
+                self.ptr_types.remove(name);
+                self.decl_types.insert(name.clone(), switched_ty);
                 self.emit_declare(name, line);
             }
             for s in body {
@@ -4621,8 +4865,8 @@ impl Compiler {
         let prefix = format!("{field}/");
         let sig = self.iface_of(ty)?.iter().find(|m| m.starts_with(&prefix))?;
         let results = sig.split_once(':').map(|(_, r)| r).unwrap_or("");
-        match results.split(',').collect::<Vec<_>>()[..] {
-            [one] if !one.is_empty() => Some(base_type(one)),
+        match crate::ast::split_type_list(results).as_slice() {
+            [one] => Some(base_type(one)),
             _ => None,
         }
     }
@@ -4634,10 +4878,14 @@ impl Compiler {
     /// tell apart.
     fn runtime_tag(&self, ty: &str) -> String {
         let base = base_type(ty);
-        if ty.starts_with('*') && self.structs.contains(&base) || self.is_defined_ptr(ty) {
+        if self.is_iface_ty(ty) {
+            String::new()
+        } else if ty.starts_with('*') && self.structs.contains(&base) || self.is_defined_ptr(ty) {
             format!("*{base}")
         } else if let Some(tag) = basic_ptr_tag(ty) {
             tag
+        } else if ty.strip_prefix('*').is_some_and(is_composite_ty) {
+            canonical_ty(ty)
         } else {
             type_to_tag(ty)
         }
@@ -4666,9 +4914,18 @@ impl Compiler {
             return false;
         }
         self.emit_get(tag_tmp, line);
+        let composite = is_composite_ty(&tag);
         let c = self.b.add_constant(Value::str(tag));
         self.b.emit(Op::LoadConst(c), line);
-        self.b.emit(Op::StrEq, line);
+        // An unboxed slice, map or func says only its kind, which is all the
+        // host can hold the written type against.
+        self.b.emit(
+            match composite {
+                true => Op::CallBuiltin(host::GTAG_IS, 2),
+                false => Op::StrEq,
+            },
+            line,
+        );
         true
     }
 
@@ -4915,6 +5172,47 @@ impl Compiler {
         }
     }
 
+    /// Evaluate a call yielding `n` values and move them into temporaries of
+    /// their declared types, so whatever they are assigned, passed or returned
+    /// to converts them as it would a variable of that type.
+    fn spill_tuple(&mut self, call: &Expr, n: usize, line: u32) -> Result<Vec<Expr>, String> {
+        let base = self.temp_counter;
+        self.temp_counter += 1;
+        let tup = format!("$sp{base}");
+        let tys = self.call_result_types(call);
+        self.expr(call)?;
+        self.types.insert(tup.clone(), NumType::Unknown);
+        self.emit_set(&tup, line);
+        let mut vals = Vec::with_capacity(n);
+        for i in 0..n {
+            self.emit_get(&tup, line);
+            self.b.emit(Op::LoadInt(i as i64), line);
+            self.b.emit(Op::CallBuiltin(host::GINDEX_GET, 2), line);
+            let t = format!("$spv{base}_{i}");
+            let ty = tys.get(i).cloned().unwrap_or_default();
+            self.types.insert(t.clone(), numtype_of_ty(&ty));
+            self.decl_types.insert(t.clone(), base_type(&ty));
+            if ty.starts_with('*') {
+                self.ptr_types.insert(t.clone(), ty);
+            }
+            self.emit_set(&t, line);
+            vals.push(Expr::Ident(t));
+        }
+        Ok(vals)
+    }
+
+    /// Whether forwarding `call`'s results as `results` converts one of them:
+    /// a concrete value entering an interface is boxed with its type, so the
+    /// callee's tuple cannot be handed on as it is.
+    fn forward_converts(&self, call: &Expr, results: &[String]) -> bool {
+        let from = self.call_result_types(call);
+        from.len() == results.len()
+            && from
+                .iter()
+                .zip(results)
+                .any(|(f, t)| self.is_iface_ty(t) && !self.is_iface_ty(f) && !f.is_empty())
+    }
+
     /// Lower a parallel assignment `t… = v…`. Right-hand sides are evaluated into
     /// temporaries *first* (so `a, b = b, a` swaps), then each temp is assigned to
     /// its target. Also handles `a, b = f()` where a call returns exactly as many
@@ -4939,17 +5237,9 @@ impl Compiler {
             && values.len() == 1
             && self.call_result_count(&values[0]) == Some(targets.len())
         {
-            let tup = format!("$am{n}");
-            self.expr(&values[0])?;
-            self.emit_set(&tup, line);
-            for (i, target) in targets.iter().enumerate() {
-                self.emit_get(&tup, line);
-                self.b.emit(Op::LoadInt(i as i64), line);
-                self.b.emit(Op::CallBuiltin(host::GINDEX_GET, 2), line);
-                let tmp = format!("$amv{n}_{i}");
-                self.types.insert(tmp.clone(), NumType::Unknown);
-                self.emit_set(&tmp, line);
-                self.assign(target, AssignOp::Set, &Expr::Ident(tmp), line)?;
+            let vals = self.spill_tuple(&values[0], targets.len(), line)?;
+            for (target, val) in targets.iter().zip(&vals) {
+                self.assign(target, AssignOp::Set, val, line)?;
             }
             return Ok(());
         }
@@ -5076,9 +5366,7 @@ impl Compiler {
                     {
                         self.emit_arith(assign_binop(op), l, r, const_int(value), line);
                         // `u8++` / `i8 += n` wrap at the variable's declared width.
-                        if let Some(ty) = self.sized_int_ty(&Expr::Ident(name.clone())) {
-                            self.emit_narrow(&ty, line);
-                        }
+                        self.emit_wrap(&Expr::Ident(name.clone()), line);
                     }
                 }
                 self.emit_set(name, line);
@@ -5113,9 +5401,7 @@ impl Compiler {
                             line,
                         );
                         // `xs[i] += n` wraps at the element type's width.
-                        if let Some(ty) = self.sized_int_ty(target) {
-                            self.emit_narrow(&ty, line);
-                        }
+                        self.emit_wrap(target, line);
                     }
                 }
                 self.b.emit(Op::CallBuiltin(host::GINDEX_SET, 3), line);
@@ -5148,9 +5434,7 @@ impl Compiler {
                             line,
                         );
                         // `s.f += n` wraps at the field's declared width.
-                        if let Some(ty) = self.sized_int_ty(target) {
-                            self.emit_narrow(&ty, line);
-                        }
+                        self.emit_wrap(target, line);
                     }
                 }
                 self.b.emit(Op::CallBuiltin(host::GFIELD_SET, 3), line);
@@ -5188,9 +5472,7 @@ impl Compiler {
                                 const_int(value),
                                 line,
                             );
-                            if let Some(ty) = self.sized_int_ty(target) {
-                                self.emit_narrow(&ty, line);
-                            }
+                            self.emit_wrap(target, line);
                         }
                     }
                 }
@@ -5314,6 +5596,20 @@ impl Compiler {
             }
             self.emit_bind(k, define);
             self.types.insert(k.clone(), NumType::Unknown);
+            if define {
+                let under = self.underlying(&iter_ty);
+                let kty = match map_key_ty(&under) {
+                    Some(k) => k.to_string(),
+                    None if iter_ty.is_empty() => String::new(),
+                    None if int_range_ty(&iter_ty) => iter_ty.clone(),
+                    None => "int".to_string(),
+                };
+                self.ptr_types.remove(k);
+                if kty.starts_with('*') {
+                    self.ptr_types.insert(k.clone(), kty.clone());
+                }
+                self.decl_types.insert(k.clone(), base_type(&kty));
+            }
         }
         // val := GRANGE_VAL($it, key)  — the loop value for the current key. This
         // indexes a slice/map element but decodes the rune of a string (Go ranges
@@ -5344,8 +5640,13 @@ impl Compiler {
             // Only when the element type is actually known: recording an empty
             // one would clobber whatever an outer declaration of this name left
             // behind, which is what `emit_narrow` and the width tags read.
+            let elem = elem_of_type(&self.underlying(&iter_ty)).unwrap_or(elem);
             if !elem.is_empty() {
-                self.decl_types.insert(v.clone(), elem);
+                self.ptr_types.remove(v);
+                if elem.starts_with('*') {
+                    self.ptr_types.insert(v.clone(), elem.clone());
+                }
+                self.decl_types.insert(v.clone(), base_type(&elem));
             }
         }
 
@@ -6184,6 +6485,44 @@ impl Compiler {
                 }
             }
         }
+        // `Stack[int]{…}`: the object carries its type arguments, which its
+        // methods read their type parameters from.
+        if let Some(i) = given
+            .iter()
+            .position(|(k, _)| k.as_deref() == Some(crate::ast::TARGS_FIELD))
+        {
+            let mut given = given.to_vec();
+            let (_, inst) = given.remove(i);
+            // An omitted field of type `T` is the zero value of what `T` is
+            // here, so the literal is lowered with the arguments substituted.
+            let decl = self.struct_fields.get(type_name).cloned();
+            if let (Expr::Instantiate { targs, .. }, Some(decl), Some(names)) =
+                (&inst, &decl, self.struct_tparams.get(type_name))
+            {
+                let bound = decl
+                    .iter()
+                    .map(|(f, ty)| {
+                        let ty = map_type_words(ty, |w| {
+                            targs.get(names.iter().position(|n| n == w)?).cloned()
+                        });
+                        (f.clone(), ty)
+                    })
+                    .collect();
+                self.struct_fields.insert(type_name.to_string(), bound);
+            }
+            let lowered = self.struct_lit(type_name, &given);
+            if let Some(decl) = decl {
+                self.struct_fields.insert(type_name.to_string(), decl);
+            }
+            lowered?;
+            if let Expr::Instantiate { targs, .. } = inst {
+                let bound: Vec<Option<String>> = targs.into_iter().map(Some).collect();
+                self.emit_targ_names(&bound, 0);
+                let argc = bound.len() as u8 + 1;
+                self.b.emit(Op::CallBuiltin(host::GSTRUCT_TARGS, argc), 0);
+            }
+            return Ok(());
+        }
         // `new(pkg.T)` names a type of an imported package, which the parser
         // cannot see, so it is parsed as `&pkg.T{}`. A `T` that turns out not
         // to be a struct (`new(time.Duration)`) takes its own zero value.
@@ -6373,14 +6712,18 @@ impl Compiler {
         // `q := p` and `v := *p` reach the run time as the same handle, and only
         // the AST still knows which is which.
         let ty = self.type_name(e);
-        if matches!(
+        let is_deref = matches!(
             e,
             Expr::Unary {
                 op: UnOp::Deref,
                 ..
             }
-        ) && self.structs.contains(&base_type(&ty))
-        {
+        );
+        // `*p` of a `**T` is a pointer, which copies as one.
+        if is_deref && self.static_ptr_ty(e).is_some() {
+            return Ok(());
+        }
+        if is_deref && self.structs.contains(&base_type(&ty)) {
             self.b.emit(Op::CallBuiltin(host::GSTRUCT_COPY, 1), 0);
             return Ok(());
         }
@@ -6647,7 +6990,7 @@ impl Compiler {
                 let arity: usize = head[prefix.len()..].parse().unwrap_or(0);
                 let results = match res.is_empty() {
                     true => Vec::new(),
-                    false => res.split(',').map(str::to_string).collect(),
+                    false => crate::ast::split_type_list(res),
                 };
                 (arity, vec![String::new(); arity], results)
             }
@@ -6838,7 +7181,13 @@ impl Compiler {
         let mut candidates: Vec<String> = self
             .methods
             .iter()
-            .filter(|((_, m), &arity)| m == method && arity == args.len())
+            .filter(|(key @ (_, m), &arity)| {
+                m == method
+                    && match self.variadic_methods.contains(key) {
+                        true => args.len() + 1 >= arity,
+                        false => args.len() == arity,
+                    }
+            })
             .map(|((t, _), _)| t.clone())
             .collect();
         candidates.sort();
@@ -6913,11 +7262,15 @@ impl Compiler {
             // receiver question is answerable here even though the static type
             // was not.
             self.emit_recv_copy(t, method);
-            for a in args {
-                self.emit_value(a)?;
-            }
+            // Every candidate has the interface's signature, so its declared
+            // parameter types are the ones the arguments convert to.
+            let key = (t.clone(), method.to_string());
+            let param_tys = self.method_param_tys.get(&key).cloned().unwrap_or_default();
+            let variadic = self.variadic_methods.contains(&key);
+            let what = format!("`{t}.{method}`");
+            let argc = self.emit_call_operands(&param_tys, variadic, args, spread, &what, line)?;
             let idx = self.b.add_name(&format!("{t}.{method}"));
-            self.b.emit(Op::Call(idx, args.len() as u8 + 1), line);
+            self.b.emit(Op::Call(idx, argc as u8 + 1), line);
             end_jumps.push(self.b.emit(Op::Jump(0), line));
             let next = self.b.current_pos();
             self.b.patch_jump(jf, next);
@@ -6939,6 +7292,9 @@ impl Compiler {
     fn call_result_count(&self, e: &Expr) -> Option<usize> {
         if let Expr::Call { func, .. } = e {
             match func.as_ref() {
+                Expr::Instantiate { name, .. } => {
+                    return self.funcs.get(name).map(|s| s.nresults);
+                }
                 Expr::Ident(name) => {
                     if let Some(s) = self.funcs.get(name) {
                         return Some(s.nresults);
@@ -6996,7 +7352,7 @@ impl Compiler {
                             let results = sig.split_once(':').map(|(_, r)| r).unwrap_or("");
                             return Some(match results.is_empty() {
                                 true => 0,
-                                false => results.split(',').count(),
+                                false => crate::ast::split_type_list(results).len(),
                             });
                         }
                         // A func-typed *field* `p.pair(4)`: its declared type's
@@ -7045,10 +7401,13 @@ impl Compiler {
                 false => self.static_ptr_ty(x).into_iter().collect(),
             };
         }
-        if let Expr::Ident(name) = func.as_ref() {
-            if let Some(sig) = self.funcs.get(name) {
-                return sig.results.clone();
-            }
+        let (name, targs) = match func.as_ref() {
+            Expr::Ident(name) => (name.as_str(), None),
+            Expr::Instantiate { name, targs } => (name.as_str(), Some(targs.as_slice())),
+            _ => ("", None),
+        };
+        if let Some(sig) = self.funcs.get(name) {
+            return self.instantiate_results(name, &sig.results, args, targs);
         }
         // A natively implemented stdlib function: its declared signature
         // (`strconv.ParseUint` yields a `uint64`, not an untyped integer).
@@ -7062,6 +7421,15 @@ impl Compiler {
             if !rt.is_empty() {
                 if let Some(rs) = self.method_results.get(&(base_type(&rt), field.clone())) {
                     return rs.clone();
+                }
+                // Through an interface: the results its method set declares.
+                let prefix = format!("{field}/");
+                let sig = self
+                    .iface_of(&rt)
+                    .and_then(|ms| ms.iter().find(|m| m.starts_with(&prefix)))
+                    .and_then(|m| m.split_once(':'));
+                if let Some((_, results)) = sig {
+                    return crate::ast::split_type_list(results);
                 }
             }
         }
@@ -7226,6 +7594,12 @@ impl Compiler {
                 {
                     name.clone()
                 }
+                // `any(x)` / `error(e)` is an interface value.
+                Expr::Ident(name)
+                    if self.iface_names.contains(name) && !self.funcs.contains_key(name) =>
+                {
+                    name.clone()
+                }
                 // The builtins `len`, `cap` and `copy` return an `int`.
                 Expr::Ident(name)
                     if matches!(name.as_str(), "len" | "cap" | "copy")
@@ -7234,6 +7608,14 @@ impl Compiler {
                         && !self.funcs.contains_key(name) =>
                 {
                     "int".to_string()
+                }
+                Expr::Ident(name) | Expr::Instantiate { name, .. }
+                    if self.generic_fns.contains_key(name) =>
+                {
+                    self.call_result_types(e)
+                        .first()
+                        .map(|t| base_type(t))
+                        .unwrap_or_default()
                 }
                 Expr::Ident(name) => self
                     .funcs
@@ -7391,7 +7773,8 @@ impl Compiler {
                 op: UnOp::Deref,
                 ..
             }
-        ) {
+        ) && self.static_ptr_ty(e).is_none()
+        {
             self.b.emit(Op::CallBuiltin(host::GSTRUCT_COPY, 1), 0);
         }
         Ok(())
@@ -7609,14 +7992,35 @@ impl Compiler {
         self.emit_arith(op, l, r, const_int(rhs), 0);
         // Go's arithmetic is fixed-width: a sized operand makes the result wrap
         // at its own width, not at 64 bits.
-        if let Some(ty) = self.sized_int_ty(&Expr::Binary {
-            op,
-            lhs: Box::new(lhs.clone()),
-            rhs: Box::new(rhs.clone()),
-        }) {
-            self.emit_narrow(&ty, 0);
-        }
+        self.emit_wrap(
+            &Expr::Binary {
+                op,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(rhs.clone()),
+            },
+            0,
+        );
         Ok(())
+    }
+
+    /// Bring the arithmetic result on the stack to the width of `e`'s type: a
+    /// sized integer wraps, and a type parameter's value wraps or rounds at the
+    /// type the call bound the parameter to.
+    fn emit_wrap(&mut self, e: &Expr, line: u32) {
+        if let Some(ty) = self.sized_int_ty(e) {
+            self.emit_narrow(&ty, line);
+            return;
+        }
+        if self.cur_tparams.is_empty()
+            || matches!(e, Expr::Binary { op, .. } if str_compare_op(*op).is_some())
+        {
+            return;
+        }
+        let ty = self.type_name(e);
+        if self.cur_tparams.contains(&ty) && self.static_ptr_ty(e).is_none() {
+            self.emit_get(&format!("$T_{ty}"), line);
+            self.b.emit(Op::CallBuiltin(host::GCONV, 2), line);
+        }
     }
 
     /// Whether `e`'s static Go type is an interface — `any`/`interface{}`,
@@ -7782,17 +8186,67 @@ impl Compiler {
     /// Go's for `*T`.
     fn emit_iface_box(&mut self, e: &Expr, line: u32) {
         let ty = self.type_name(e);
-        let ptr_tag = self
-            .static_ptr_ty(e)
-            .and_then(|t| basic_ptr_tag(&t).or_else(|| self.is_defined_ptr(&t).then_some(t)));
+        // A value of a type parameter's type is boxed as whatever the call
+        // bound the parameter to.
+        if self.cur_tparams.contains(&ty) && self.static_ptr_ty(e).is_none() {
+            self.emit_get(&format!("$T_{ty}"), line);
+            self.b.emit(Op::CallBuiltin(host::GNAMED_BOX, 2), line);
+            return;
+        }
+        let ptr_tag = self.static_ptr_ty(e).and_then(|t| {
+            let composite = t.strip_prefix('*').is_some_and(is_composite_ty);
+            match basic_ptr_tag(&t) {
+                Some(tag) => Some(tag),
+                None if composite => Some(canonical_ty(&t)),
+                None => self.is_defined_ptr(&t).then_some(t),
+            }
+        });
         let tag = match ptr_tag {
             Some(tag) => tag,
             None if self.defined_types.contains_key(&ty) => ty,
-            None => return,
+            None => match self.plain_iface_tag(e, &ty) {
+                Some(tag) => tag,
+                None => return,
+            },
         };
         let c = self.b.add_constant(Value::str(tag));
         self.b.emit(Op::LoadConst(c), line);
         self.b.emit(Op::CallBuiltin(host::GNAMED_BOX, 2), line);
+    }
+
+    /// The interface tag of a value whose run-time representation does not name
+    /// its type: a sized or unsigned integer and a `float32` are a bare number,
+    /// and a slice, map, func or channel does not record its element or
+    /// signature types. `None` for a value that names itself (`int`, `string`,
+    /// a struct), a pointer, or an expression of unknown type.
+    fn plain_iface_tag(&self, e: &Expr, ty: &str) -> Option<String> {
+        if self.is_nil_literal(e) || self.static_ptr_ty(e).is_some() {
+            return None;
+        }
+        if matches!(e, Expr::Rune(_)) {
+            return Some("int32".to_string());
+        }
+        let ty = match ty {
+            "" => self.sized_int_ty(e).or_else(|| self.u64_ty(e)),
+            _ => Some(ty.to_string()),
+        }?;
+        let names_itself = matches!(ty.as_str(), "int" | "float64" | "string" | "bool" | "func")
+            || self.structs.contains(&ty)
+            || self.is_iface_ty(&ty)
+            || self.mentions_tparam(&ty);
+        if names_itself || !(is_conversion_type(&ty) || is_composite_ty(&ty)) {
+            return None;
+        }
+        Some(canonical_ty(&ty))
+    }
+
+    /// Whether the written type `ty` names a type parameter of the function
+    /// being compiled.
+    fn mentions_tparam(&self, ty: &str) -> bool {
+        !self.cur_tparams.is_empty()
+            && ty
+                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                .any(|w| self.cur_tparams.iter().any(|t| t == w))
     }
 
     /// Whether `ty` is a pointer to any defined non-struct type (`*Celsius`,
@@ -7837,7 +8291,10 @@ impl Compiler {
             Expr::Rune(_) => "int32".to_string(),
             Expr::Float(..) => "float64".to_string(),
             Expr::Bool(_) => "bool".to_string(),
-            _ => self.type_name(rhs),
+            // `&p` of a `*T` is a `**T`.
+            _ => self
+                .static_ptr_ty(rhs)
+                .unwrap_or_else(|| self.type_name(rhs)),
         }
     }
 
@@ -7850,7 +8307,17 @@ impl Compiler {
                 op: UnOp::Addr,
                 rhs,
             } => Some(format!("*{}", self.pointee_ty(rhs))),
+            // `*p` of a `**T` is itself a pointer.
+            Expr::Unary {
+                op: UnOp::Deref,
+                rhs,
+            } => self
+                .static_ptr_ty(rhs)
+                .and_then(|t| t.strip_prefix('*').map(str::to_string))
+                .filter(|t| t.starts_with('*')),
             Expr::Ident(n) => self.ptr_types.get(n).cloned(),
+            // `x.(*T)`, and the comma-ok form's value.
+            Expr::TypeAssert { ty, .. } => Some(ty.clone()).filter(|t| t.starts_with('*')),
             Expr::Call { func, args, .. } if matches!(&**func, Expr::Ident(n) if n == "$new") => {
                 args.first().map(|a| format!("*{}", self.pointee_ty(a)))
             }
@@ -8311,7 +8778,10 @@ impl Compiler {
     /// one — how `xs[i] += n` learns the width to wrap at.
     fn elem_ty_of(&self, e: &Expr) -> Option<String> {
         match e {
-            Expr::Ident(n) => self.decl_types.get(n).and_then(|t| elem_of_type(t)),
+            Expr::Ident(n) => self
+                .decl_types
+                .get(n)
+                .and_then(|t| elem_of_type(&self.underlying(t))),
             Expr::SliceLit { elem_ty, .. } => Some(elem_ty.clone()),
             Expr::MapLit { val_ty, .. } => Some(val_ty.clone()),
             Expr::Make {
@@ -8323,7 +8793,7 @@ impl Compiler {
                     Some(elem_ty.clone())
                 }
             }
-            _ => None,
+            _ => elem_of_type(&self.underlying(&self.type_name(e))),
         }
     }
 
@@ -8626,22 +9096,7 @@ impl Compiler {
         if args.len() == 1 && !spread {
             if let Some(n) = self.call_result_count(&args[0]) {
                 if n >= 2 {
-                    let base = self.temp_counter;
-                    self.temp_counter += 1;
-                    let tup = format!("$sp{base}");
-                    self.expr(&args[0])?;
-                    self.emit_set(&tup, line);
-                    let mut expanded = Vec::with_capacity(n);
-                    for i in 0..n {
-                        self.emit_get(&tup, line);
-                        self.b.emit(Op::LoadInt(i as i64), line);
-                        self.b.emit(Op::CallBuiltin(host::GINDEX_GET, 2), line);
-                        let t = format!("$spv{base}_{i}");
-                        self.types.insert(t.clone(), NumType::Unknown);
-                        self.decl_types.insert(t.clone(), String::new());
-                        self.emit_set(&t, line);
-                        expanded.push(Expr::Ident(t));
-                    }
+                    let expanded = self.spill_tuple(&args[0], n, line)?;
                     return self.call_inner(func, &expanded, false, line);
                 }
             }
@@ -8816,7 +9271,18 @@ impl Compiler {
                     };
                     for (n, a) in args.iter().enumerate() {
                         if spread && n == last {
-                            self.expr(a)?;
+                            // Each element prints through its method under the
+                            // verb it meets.
+                            if has_stringify {
+                                self.call(
+                                    &Expr::Ident("$showAll".to_string()),
+                                    std::slice::from_ref(a),
+                                    false,
+                                    line,
+                                )?;
+                            } else {
+                                self.expr(a)?;
+                            }
                             self.b.emit(Op::CallBuiltin(host::GSPREAD, 1), line);
                             continue;
                         }
@@ -8878,6 +9344,12 @@ impl Compiler {
                             }
                         } else {
                             self.expr(a)?;
+                            // A type parameter's value is what the call bound the
+                            // parameter to; no static type here says more.
+                            if self.cur_tparams.contains(&self.type_name(a)) {
+                                self.emit_iface_box(a, line);
+                                continue;
+                            }
                             // `*p` hands `fmt` the struct value, not the pointer:
                             // `{30}`, never `&{30}`.
                             if matches!(
@@ -9296,6 +9768,13 @@ impl Compiler {
                     .emit(Op::CallBuiltin(host::GSTRUCT_WITH, args.len() as u8), line);
                 return Ok(());
             }
+            if name == "$shown" {
+                for a in args {
+                    self.expr(a)?;
+                }
+                self.b.emit(Op::CallBuiltin(host::GSHOWN, 2), line);
+                return Ok(());
+            }
             // The vendored `fmt` scanner's one intrinsic, standing in for
             // `reflect.Value.Type().String()`: `%T`'s text for an operand it
             // cannot scan.
@@ -9590,6 +10069,13 @@ impl Compiler {
                 }
             },
             Expr::Call { func, args, .. } => match func.as_ref() {
+                Expr::Ident(name) | Expr::Instantiate { name, .. }
+                    if self.generic_fns.contains_key(name) =>
+                {
+                    self.call_result_types(e)
+                        .first()
+                        .map_or(NumType::Unknown, |t| numtype_of_ty(t))
+                }
                 Expr::Ident(name) => match name.as_str() {
                     "len" | "cap" | "copy" => NumType::Int,
                     // A conversion `T(x)` is typed as T.
@@ -9957,20 +10443,53 @@ fn ptr_conversion<'a>(func: &'a Expr, args: &'a [Expr]) -> Option<(&'a str, &'a 
 }
 
 fn type_to_tag(ty: &str) -> String {
-    let ty = ty.trim_start_matches('*');
-    // A fixed-size array shares the slice's runtime object, so it shares the
-    // runtime tag: `[3]int` and `[]int` both answer `[]`.
-    if ty.starts_with("[]") || array_elem_ty(ty).is_some() {
-        "[]".to_string()
-    } else if ty.starts_with("map[") {
-        "map".to_string()
-    } else if ty.starts_with("func") {
-        "func".to_string()
-    } else if ty == "any" || ty == "interface{}" || ty == "interface{ }" || ty == "error" {
-        String::new()
-    } else {
-        ty.to_string()
+    match ty.trim_start_matches('*') {
+        "any" | "interface{}" | "interface{ }" | "error" => String::new(),
+        ty => canonical_ty(ty),
     }
+}
+
+/// Whether `ty` is a written slice, array, map, func or channel type.
+fn is_composite_ty(ty: &str) -> bool {
+    ["[", "map[", "func(", "chan ", "<-chan ", "chan<- "]
+        .iter()
+        .any(|p| ty.starts_with(p))
+}
+
+/// A written type with the predeclared aliases resolved wherever they appear —
+/// `byte` is `uint8`, `rune` is `int32`, `any` is `interface{}` — so two
+/// spellings of one type give one runtime tag.
+fn canonical_ty(ty: &str) -> String {
+    map_type_words(ty, |w| {
+        let canonical = match w {
+            "byte" => "uint8",
+            "rune" => "int32",
+            "any" => "interface{}",
+            _ => return None,
+        };
+        Some(canonical.to_string())
+    })
+}
+
+/// `ty` with each type name in it replaced by `f` of it, or kept when `f`
+/// answers `None`.
+fn map_type_words(ty: &str, f: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(ty.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        out.push_str(&f(word).unwrap_or_else(|| word.clone()));
+        word.clear();
+    };
+    for c in ty.chars() {
+        if c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '$') {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 /// Whether `name` is a written func, channel or interface type, which reaches

@@ -811,6 +811,7 @@ fn add_errorf_type(prog: &mut Program) {
             name: ty.to_string(),
             fields,
             embedded: Vec::new(),
+            type_params: Vec::new(),
         });
         prog.funcs.push(getter(ty, "Error", "s", "string"));
         if let (Some((field, _)), Some(ret)) = (extra, unwrap_ret) {
@@ -998,6 +999,34 @@ fn add_stringify(prog: &mut Program) {
                 }
             }
         }
+        // `fmt.Printf(f, xs...)`: the element's verb is a run-time fact, so
+        // each keeps the operand beside the text (`$shown`).
+        if name == "any" {
+            let mut show = f.clone();
+            for s in &mut show.body {
+                let Stmt::For { body, .. } = s else { continue };
+                for s in body {
+                    if let Stmt::Assign {
+                        value: text @ Expr::Call { .. },
+                        ..
+                    } = s
+                    {
+                        let Expr::Call { args, .. } = &*text else {
+                            continue;
+                        };
+                        let args = vec![text.clone(), args[0].clone()];
+                        *text = Expr::Call {
+                            func: Box::new(Expr::Ident("$shown".to_string())),
+                            args,
+                            spread: false,
+                            line: 0,
+                        };
+                    }
+                }
+            }
+            show.name = "$showAll".to_string();
+            prog.funcs.push(show);
+        }
         f.name = format!("$stringifyAll_{name}");
         prog.funcs.push(f);
     }
@@ -1068,6 +1097,35 @@ fn add_stringify(prog: &mut Program) {
         if !shown.any_method.contains(ty) {
             arms.push((format!("*{ty}"), rebuild, false));
         }
+    }
+    // A slice of such a type held in an interface renders element by element,
+    // as a slice operand does.
+    for t in &all_types {
+        let name = format!("$stringifyAll_{t}");
+        if !prog.funcs.iter().any(|f| f.name == name) {
+            continue;
+        }
+        let helper = Expr::Ident(name);
+        arms.push((
+            format!("[]{t}"),
+            call(helper, vec![Expr::Ident("$t".to_string())]),
+            false,
+        ));
+    }
+    // So does a slice of interfaces, whatever its elements hold.
+    let ifaces = prog.interfaces.iter().map(|i| i.name.clone());
+    for t in ["any".to_string(), "error".to_string()]
+        .into_iter()
+        .chain(ifaces.filter(|n| !n.contains(['.', '{', '$'])))
+    {
+        arms.push((
+            format!("[]{t}"),
+            call(
+                Expr::Ident("$stringifyAll_any".to_string()),
+                vec![Expr::Ident("$t".to_string())],
+            ),
+            false,
+        ));
     }
     let cases: Vec<TypeSwitchCase> = arms
         .into_iter()

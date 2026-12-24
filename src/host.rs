@@ -435,6 +435,19 @@ pub const GAPPEND_SIZE: u16 = 1013;
 
 /// `[count]` → `count`, panicking `negative shift amount` when it is negative.
 pub const GSHIFT_COUNT: u16 = 1015;
+/// `[tag, "type"]` → whether a value whose runtime tag is `tag` has the written
+/// composite type: equal tags, or an unboxed slice, map or func, whose tag is
+/// its bare kind.
+pub const GTAG_IS: u16 = 1029;
+/// `[struct, "T1", …]` → the struct, its generic type's arguments recorded.
+pub const GSTRUCT_TARGS: u16 = 1030;
+/// `[receiver, i]` → type argument `i` its [`GSTRUCT_TARGS`] recorded, `""` if
+/// none was.
+pub const GRECV_TARG: u16 = 1031;
+/// `[rendered, operand]` → a `fmt` operand that prints `rendered` under the
+/// verbs that call `String()` / `Error()` and `operand` under the rest: for an
+/// operand whose verb is not known where the call is compiled.
+pub const GSHOWN: u16 = 1032;
 
 /// `[rendered, operand]` → `rendered`, marked as text of a non-string-kind
 /// operand when `operand` is not itself of string kind. `fmt.Print`/`Sprint`
@@ -579,6 +592,10 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(GELEM_TAG, b_elem_tag);
     vm.register_builtin(GNAMED_BOX, b_named_box);
     vm.register_builtin(GUNNAME, b_unname);
+    vm.register_builtin(GTAG_IS, b_tag_is);
+    vm.register_builtin(GSTRUCT_TARGS, b_struct_targs);
+    vm.register_builtin(GRECV_TARG, b_recv_targ);
+    vm.register_builtin(GSHOWN, b_shown);
     vm.register_builtin(GDEREF, b_deref);
     vm.register_builtin(GCHAN_HANDLE, b_chan_handle);
     vm.register_builtin(GCHAN_CLOSE_CHECK, b_chan_close_check);
@@ -792,9 +809,9 @@ fn b_assert(vm: &mut VM, argc: u8) -> Value {
     let got = type_tag_of(&v);
     if want.is_empty() {
         v
-    } else if want == got {
-        // Asserted to its concrete type, a defined value leaves its box.
-        unname(&v)
+    } else if tag_is(&got, &want) {
+        // Asserted to its concrete type, a boxed value leaves its box.
+        raw_value(&v)
     } else {
         // Not a `runtime error: ` message: Go's `TypeAssertionError` text starts
         // at `interface conversion`.
@@ -838,6 +855,24 @@ fn type_tag_of(v: &Value) -> String {
     }
 }
 
+/// Whether a runtime tag names the written type `want` ([`GTAG_IS`]).
+fn tag_is(tag: &str, want: &str) -> bool {
+    tag == want
+        || match tag {
+            "[]" => want.starts_with('['),
+            "map" => want.starts_with("map["),
+            "func" => want.starts_with("func("),
+            _ => false,
+        }
+}
+
+/// [`GTAG_IS`].
+fn b_tag_is(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let text = |i: usize| args.get(i).map(go_str).unwrap_or_default();
+    Value::bool(tag_is(&text(0), &text(1)))
+}
+
 /// `[value]` → the runtime type name used by type switches and assertions.
 fn b_typetag(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
@@ -850,7 +885,7 @@ fn b_typetag(vm: &mut VM, argc: u8) -> Value {
 fn b_conv(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
     let v = args.first().cloned().unwrap_or(Value::Undef);
-    let ty = args.get(1).map(go_str).unwrap_or_default();
+    let ty = underlying_ty(&args.get(1).map(go_str).unwrap_or_default());
     match ty.as_str() {
         "int" | "int64" | "uint" | "uint64" | "uintptr" => Value::Int(to_int_wide(&v)),
         "int8" => Value::Int(to_int_wide(&v) as i8 as i64),
@@ -1861,6 +1896,8 @@ pub(crate) enum HostObj {
     /// `%T` and `%#v` print. [`b_named_box`] applies it; the formatter unwraps
     /// it everywhere else, and it never reaches the program.
     Named { ty: String, inner: Value },
+    /// A `fmt` operand together with its method's text ([`GSHOWN`]).
+    Shown { text: Value, operand: Value },
     /// A slice or map operand of `fmt` awaiting its element-type tag: the
     /// operand itself, not a copy, so a later argument that mutates it is
     /// reflected, as it is in Go (which prints after every argument is
@@ -2362,6 +2399,7 @@ fn sharp_typed(v: &Value, ty: &str) -> String {
 
 /// Clear the object heap, defer stack, and panic state. Called at each run start.
 pub fn heap_reset() {
+    STRUCT_TARGS.with(|t| t.borrow_mut().clear());
     HEAP.with(|h| h.borrow_mut().clear());
     METHOD_SETS.with(|m| m.borrow_mut().clear());
     DEFERS.with(|d| d.borrow_mut().clear());
@@ -2406,6 +2444,12 @@ fn slice_backing(id: u32) -> Option<(u32, usize, usize)> {
             kind: NilKind::Slice,
             ..
         }) => Some((id, 0, 0)),
+        // A slice held in an interface (`sort.Slice`'s operand, which the Go
+        // half swaps through) is the slice in the box.
+        Some(HostObj::Named {
+            inner: Value::Obj(inner),
+            ..
+        }) => slice_backing(*inner),
         _ => None,
     })
 }
@@ -2519,6 +2563,11 @@ fn key_eq(a: &Value, b: &Value) -> bool {
                         Some(HostObj::Slice { elems: ex, .. }),
                         Some(HostObj::Slice { elems: ey, .. }),
                     ) => ex.len() == ey.len() && ex.iter().zip(ey).all(|(a, b)| key_eq(a, b)),
+                    // The width boxes a `Named` holds compare by their number.
+                    (Some(HostObj::F32(x)), Some(HostObj::F32(y))) => x == y,
+                    (Some(HostObj::U64 { val: x, .. }), Some(HostObj::U64 { val: y, .. })) => {
+                        x == y
+                    }
                     // Two defined values in a `map[any]V` are one key when the
                     // type and the value both match.
                     (
@@ -2620,6 +2669,8 @@ fn map_key(v: &Value) -> Option<MapKey> {
                 Some(HostObj::Slice { elems, .. }) => Some(MapKey::Array(
                     elems.iter().map(map_key).collect::<Option<Vec<_>>>()?,
                 )),
+                Some(HostObj::F32(f)) => map_key(&Value::Float(f64::from(*f))),
+                Some(HostObj::U64 { val, .. }) => Some(MapKey::Int(*val as i64)),
                 Some(HostObj::Named { ty, inner }) => {
                     Some(MapKey::Named(ty.clone(), Box::new(map_key(inner)?)))
                 }
@@ -2885,6 +2936,10 @@ fn map_insert_all(map: &mut GoMap, flat: Vec<Value>) {
 /// `map[K]V{k0: v0, …}` — build a map from popped `k0,v0,k1,v1,…` pairs.
 fn b_map_lit(vm: &mut VM, argc: u8) -> Value {
     let flat = pop_args(vm, argc);
+    if let Some(ty) = flat.iter().step_by(2).find_map(uncomparable_type) {
+        runtime_panic(vm, format!("hash of unhashable type {ty}"));
+        return Value::Undef;
+    }
     let mut m = GoMap::default();
     map_insert_all(&mut m, flat);
     Value::Obj(heap_alloc(HostObj::Map(m)))
@@ -3155,6 +3210,11 @@ fn b_index_set(vm: &mut VM, argc: u8) -> Value {
     // Go's nil map is readable but not writable.
     if nil_kind(&recv) == Some(NilKind::Map) {
         plain_panic(vm, "assignment to entry in nil map".to_string());
+        return Value::Undef;
+    }
+    // A key in an interface may have a type with no hash.
+    if let Some(ty) = uncomparable_type(&key) {
+        runtime_panic(vm, format!("hash of unhashable type {ty}"));
         return Value::Undef;
     }
     // Find an existing key (by value) without holding the borrow across key_eq,
@@ -3643,7 +3703,7 @@ pub fn iface_eq(a: &Value, b: &Value) -> bool {
         return false;
     }
     // Same dynamic type: two boxed defined values compare by what they hold.
-    let (a, b) = (&unname(a), &unname(b));
+    let (a, b) = (&raw_value(a), &raw_value(b));
     if let Some(same) = ptr_eq(a, b) {
         return same;
     }
@@ -3662,7 +3722,57 @@ fn b_iface_eq(vm: &mut VM, argc: u8) -> Value {
     let a = args.first().cloned().unwrap_or(Value::Undef);
     let b = args.get(1).cloned().unwrap_or(Value::Undef);
     let ne = args.get(2).map(|v| v.to_int() != 0).unwrap_or(false);
+    // Only an identical dynamic type is compared at all, and one with no `==`
+    // panics (runtime/alg.go `efaceeq`).
+    if let Some(ty) = uncomparable_type(&a) {
+        if go_type_name(&a) == go_type_name(&b) {
+            runtime_panic(vm, format!("comparing uncomparable type {ty}"));
+            return Value::Undef;
+        }
+    }
     Value::bool(iface_eq(&a, &b) != ne)
+}
+
+/// Whether the written type `ty` has no `==`: a slice, map or func, or an array
+/// or struct holding one. (An interface may hold one; that is found by value.)
+fn type_uncomparable(ty: &str) -> bool {
+    let under = underlying_ty(ty);
+    if under.starts_with("[]") || under.starts_with("map[") || under.starts_with("func") {
+        return true;
+    }
+    if under.starts_with('[') {
+        return elem_ty_spelling(&under).is_some_and(|e| type_uncomparable(&e));
+    }
+    let fields = STRUCT_FIELD_TYPES.with(|t| t.borrow().get(under.as_str()).cloned());
+    fields.is_some_and(|fs| fs.iter().any(|(_, t)| type_uncomparable(t)))
+}
+
+/// The name of the type that makes the interface value `v` uncomparable, or
+/// `None` when `==` and map hashing are defined on it.
+fn uncomparable_type(v: &Value) -> Option<String> {
+    let Value::Obj(_) = v else { return None };
+    let name = go_type_name(v);
+    if name.starts_with('*') || name.starts_with("chan ") {
+        return None;
+    }
+    if name.starts_with("[]") || name.starts_with("map[") || name.starts_with("func(") {
+        return Some(name);
+    }
+    let raw = raw_value(v);
+    let written = match v {
+        Value::Obj(id) => HEAP.with(|h| match h.borrow().get(*id as usize) {
+            Some(HostObj::Named { ty, .. }) => Some(ty.clone()),
+            Some(HostObj::Struct { type_name, .. }) => Some(type_name.clone()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if written.is_some_and(|t| !t.starts_with('*') && type_uncomparable(&t)) {
+        return Some(name);
+    }
+    struct_fields_of(&raw)?
+        .iter()
+        .find_map(|(_, f)| uncomparable_type(f))
 }
 
 /// `s.field` read on a struct.
@@ -4280,11 +4390,50 @@ fn struct_copy(v: Value) -> Value {
     }
     // The copy is a struct *value*, never the pointer it was taken from, so it
     // compares field-wise again.
-    Value::Obj(heap_alloc(HostObj::Struct {
+    let copy = heap_alloc(HostObj::Struct {
         type_name,
         fields,
         by_ref: false,
-    }))
+    });
+    STRUCT_TARGS.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(targs) = t.get(&id).cloned() {
+            t.insert(copy, targs);
+        }
+    });
+    Value::Obj(copy)
+}
+
+thread_local! {
+    /// The type arguments of each instantiated generic struct on the heap, by
+    /// its handle ([`GSTRUCT_TARGS`]).
+    static STRUCT_TARGS: RefCell<HashMap<u32, std::rc::Rc<[String]>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// [`GSTRUCT_TARGS`].
+fn b_struct_targs(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let v = args.first().cloned().unwrap_or(Value::Undef);
+    if let Value::Obj(id) = v {
+        let targs = args[1..].iter().map(go_str).collect();
+        STRUCT_TARGS.with(|t| t.borrow_mut().insert(follow(id), targs));
+    }
+    v
+}
+
+/// [`GRECV_TARG`].
+fn b_recv_targ(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let i = args.get(1).map_or(0, Value::to_int) as usize;
+    let name = match args.first() {
+        Some(Value::Obj(id)) => STRUCT_TARGS.with(|t| {
+            let t = t.borrow();
+            t.get(&follow(*id)).and_then(|a| a.get(i).cloned())
+        }),
+        _ => None,
+    };
+    Value::str(name.unwrap_or_default())
 }
 
 /// Install the builtins plus the debug line-marker used by `go --dap`. The
@@ -4453,6 +4602,23 @@ fn pop_args(vm: &mut VM, argc: u8) -> Vec<Value> {
     expand_spread(v)
 }
 
+/// A map operand declared `map[K]V` with an unsigned 64-bit `K`, its keys
+/// tagged so they print and sort unsigned.
+fn tag_unsigned_keys(v: Value, ty: &str) -> Value {
+    let key = key_ty_spelling(ty).map(|k| underlying_ty(&k));
+    let Some(key) = key.filter(|k| matches!(k.as_str(), "uint64" | "uint" | "uintptr")) else {
+        return v;
+    };
+    let Some(pairs) = map_pairs(&v).filter(|_| nil_composite_kind(&v).is_none()) else {
+        return v;
+    };
+    let tagged = pairs
+        .into_iter()
+        .map(|(k, val)| (box_u64(&k, &key), val))
+        .collect();
+    Value::Obj(heap_alloc(HostObj::Map(GoMap::from_pairs(tagged))))
+}
+
 /// Expand a [`HostObj::Spread`] marker back into the operand list it stands for.
 ///
 /// Only a `f(xs...)` into a variadic builtin ever produces one, so the common
@@ -4475,7 +4641,11 @@ fn expand_spread(args: Vec<Value>) -> Vec<Value> {
     let args: Vec<Value> = if args.iter().any(|v| tagged(v).is_some()) {
         args.into_iter()
             .map(|v| match tagged(&v) {
-                Some((inner, ty)) => tag_elem_ty(&inner, &ty),
+                // An empty map has no pair to name its type from.
+                Some((inner, ty)) if map_pairs(&inner).is_some_and(|p| p.is_empty()) => {
+                    Value::Obj(heap_alloc(HostObj::Named { ty, inner }))
+                }
+                Some((inner, ty)) => tag_unsigned_keys(tag_elem_ty(&inner, &ty), &ty),
                 None => v,
             })
             .collect()
@@ -4692,8 +4862,9 @@ fn obj_type_name(id: u32) -> String {
             ),
             // A user-declared struct is qualified by its package, and go-rs
             // only ever compiles `package main`.
-            Some(HostObj::Struct { type_name, .. }) => package_qualified(type_name),
+            Some(HostObj::Struct { type_name, .. }) => struct_type_text(id, type_name),
             Some(HostObj::Closure { .. }) => "func()".to_string(),
+            Some(HostObj::Shown { operand, .. }) => go_type_name(operand),
             Some(HostObj::Cell(v)) => go_type_name(v),
             Some(HostObj::FieldRef { .. } | HostObj::ElemRef { .. }) => {
                 scalar_ref_get(id).map_or_else(|| "<nil>".to_string(), |v| go_type_name(&v))
@@ -4721,6 +4892,19 @@ fn obj_type_name(id: u32) -> String {
                 .unwrap_or_else(|| "<nil>".to_string()),
             None => "<nil>".to_string(),
         }
+    })
+}
+
+/// The type of struct `id` as `%T` prints it: an instantiated generic type
+/// lists its arguments (`main.Pair[string,int]`).
+fn struct_type_text(id: u32, type_name: &str) -> String {
+    let name = package_qualified(type_name);
+    STRUCT_TARGS.with(|t| match t.borrow().get(&id) {
+        Some(targs) if targs.iter().all(|a| !a.is_empty()) => {
+            let args: Vec<String> = targs.iter().map(|a| go_type_spelling(a)).collect();
+            format!("{name}[{}]", args.join(","))
+        }
+        _ => name,
     })
 }
 
@@ -4937,6 +5121,25 @@ fn key_ty_spelling(ty: &str) -> Option<String> {
     None
 }
 
+/// Whether a value of type `ty` says less than its type at run time, so that it
+/// enters an interface in a box. An `int`, a string or a struct names itself; a
+/// type parameter can be bound to any of them.
+fn needs_named_box(ty: &str) -> bool {
+    match ty.strip_prefix('*') {
+        Some(p) => STRUCT_FIELD_TYPES.with(|s| !s.borrow().contains_key(p)),
+        None => {
+            !matches!(
+                ty,
+                "" | "int" | "float64" | "string" | "bool" | "error" | "interface{}"
+            ) && (is_defined_ty(ty)
+                || is_predeclared_type(ty)
+                || matches!(ty, "byte" | "rune")
+                || !ty.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                || ty.contains(['(', '[', ' ']))
+        }
+    }
+}
+
 /// [`GNAMED_BOX`] — tag a `fmt` argument with the defined type it was written
 /// as. Stack `[value, type]`.
 fn b_named_box(vm: &mut VM, argc: u8) -> Value {
@@ -4948,6 +5151,15 @@ fn b_named_box(vm: &mut VM, argc: u8) -> Value {
         return inner;
     }
     let ty = args.get(1).map(go_str).unwrap_or_default();
+    if !needs_named_box(&ty) {
+        return inner;
+    }
+    // A `float32` and an unsigned 64-bit integer print at their own width.
+    let inner = match underlying_ty(&ty).as_str() {
+        "float32" => box_f32(&inner),
+        u @ ("uint64" | "uint" | "uintptr") => box_u64(&inner, u),
+        _ => inner,
+    };
     // A pointer type's tag (`*[]uint8`, `*int64`) names the pointer itself,
     // so it boxes the pointer as it is.
     if ty.starts_with('*') {
@@ -5096,6 +5308,31 @@ fn b_print_text(vm: &mut VM, argc: u8) -> Value {
     }))
 }
 
+/// [`GSHOWN`]. An operand no method rendered comes back as it is.
+fn b_shown(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let text = args.first().cloned().unwrap_or(Value::Undef);
+    let operand = args.get(1).cloned().unwrap_or(Value::Undef);
+    let rendered = match (&text, &operand) {
+        (Value::Obj(a), Value::Obj(b)) => a != b,
+        (Value::Obj(_), _) | (_, Value::Obj(_)) => true,
+        _ => false,
+    };
+    match rendered {
+        true => Value::Obj(heap_alloc(HostObj::Shown { text, operand })),
+        false => operand,
+    }
+}
+
+/// The rendered text and the operand of a [`HostObj::Shown`].
+fn shown_parts(v: &Value) -> Option<(Value, Value)> {
+    let Value::Obj(id) = v else { return None };
+    HEAP.with(|h| match h.borrow().get(*id as usize) {
+        Some(HostObj::Shown { text, operand }) => Some((text.clone(), operand.clone())),
+        _ => None,
+    })
+}
+
 /// The `HostObj::Named` tag [`b_print_text`] puts on rendered text. The text
 /// prints as itself everywhere; only `Print` spacing sees it is not a string.
 const PRINT_TEXT_TY: &str = "$text";
@@ -5153,7 +5390,13 @@ fn b_slice_to_array(vm: &mut VM, argc: u8) -> Value {
 
 /// [`GZERO_OF`].
 fn b_zero_of(vm: &mut VM, argc: u8) -> Value {
-    let ty = pop_args(vm, argc).first().map(go_str).unwrap_or_default();
+    zero_of(&pop_args(vm, argc).first().map(go_str).unwrap_or_default())
+}
+
+/// The zero value of the written type `ty`, `undef` for a pointer, func,
+/// channel, interface or unknown name.
+fn zero_of(ty: &str) -> Value {
+    let ty = underlying_ty(ty);
     match ty.as_str() {
         "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
         | "uint64" | "uintptr" | "byte" | "rune" => Value::Int(0),
@@ -5161,7 +5404,29 @@ fn b_zero_of(vm: &mut VM, argc: u8) -> Value {
         "string" => Value::str(String::new()),
         "bool" => Value::bool(false),
         t if t.starts_with("[]") || t.starts_with("map[") => typed_nil(t),
-        _ => Value::Undef,
+        t => {
+            if let Some((n, elem)) = t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                let elems = (0..n.parse().unwrap_or(0)).map(|_| zero_of(elem)).collect();
+                return Value::Obj(heap_alloc(HostObj::Slice {
+                    elems,
+                    arr_ty: Some(go_type_spelling(t)),
+                    elem_ty: None,
+                }));
+            }
+            let Some(decl) = STRUCT_FIELD_TYPES.with(|s| s.borrow().get(t).cloned()) else {
+                return Value::Undef;
+            };
+            let fields = decl.into_iter().map(|(f, fty)| {
+                let zero = zero_of(&fty);
+                (f, zero)
+            });
+            let fields = fields.collect();
+            Value::Obj(heap_alloc(HostObj::Struct {
+                type_name: ty.clone(),
+                fields,
+                by_ref: false,
+            }))
+        }
     }
 }
 
@@ -5376,17 +5641,40 @@ fn b_ptr_elem_set(vm: &mut VM, argc: u8) -> Value {
 /// [`GUNNAME`] — the value inside an interface box.
 fn b_unname(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
-    unname(args.first().unwrap_or(&Value::Undef))
+    raw_value(args.first().unwrap_or(&Value::Undef))
+}
+
+/// The value inside an interface box as the program computes with it: out of the
+/// [`HostObj::Named`] tag and out of the `float32` / unsigned 64-bit box that
+/// tag holds for display.
+fn raw_value(v: &Value) -> Value {
+    let v = named_parts(v).map_or_else(|| v.clone(), |(_, inner)| inner);
+    if let Some(n) = unbox_u64(&v) {
+        return Value::Int(n as i64);
+    }
+    unbox_f32(&v).map_or(v, |f| Value::Float(f64::from(f)))
 }
 
 /// The value inside a [`HostObj::Named`] tag, or the value itself. Every part of
 /// the formatter but `%T` and `%#v` reads through the tag: a defined type is its
 /// base at run time, so it prints, distributes and coerces as the base does.
+///
+/// A boxed slice or map comes out with its written element types on it, as a
+/// statically typed `fmt` operand does ([`GELEM_TAG`]): they decide whether a
+/// verb reads it as text or element by element.
 pub(crate) fn unname(v: &Value) -> Value {
-    let Value::Obj(id) = v else { return v.clone() };
+    match named_parts(v) {
+        Some((ty, inner)) => tag_elem_ty(&inner, &underlying_ty(&ty)),
+        None => v.clone(),
+    }
+}
+
+/// The type name and value of an interface box, or `None` for any other value.
+fn named_parts(v: &Value) -> Option<(String, Value)> {
+    let Value::Obj(id) = v else { return None };
     HEAP.with(|h| match h.borrow().get(*id as usize) {
-        Some(HostObj::Named { inner, .. }) => inner.clone(),
-        _ => v.clone(),
+        Some(HostObj::Named { ty, inner }) => Some((ty.clone(), inner.clone())),
+        _ => None,
     })
 }
 
@@ -5689,18 +5977,25 @@ fn obj_str_mode(id: u32, mode: FmtMode) -> String {
             Some(HostObj::Struct {
                 type_name, fields, ..
             }) => match mode {
-                FmtMode::V => {
-                    let parts: Vec<String> =
-                        fields.iter().map(|(_, v)| go_str_mode(v, mode)).collect();
-                    format!("{{{}}}", parts.join(" "))
-                }
-                FmtMode::PlusV => {
+                FmtMode::V | FmtMode::PlusV => STRUCT_FIELD_TYPES.with(|t| {
+                    let t = t.borrow();
+                    let declared = t.get(type_name.as_str());
                     let parts: Vec<String> = fields
                         .iter()
-                        .map(|(n, v)| format!("{n}:{}", go_str_mode(v, mode)))
+                        .map(|(n, v)| {
+                            let ty = declared.and_then(|d| d.iter().find(|(f, _)| f == n));
+                            let text = match ty {
+                                Some((_, ty)) => declared_text(v, ty, mode),
+                                None => go_str_mode(v, mode),
+                            };
+                            match mode {
+                                FmtMode::PlusV => format!("{n}:{text}"),
+                                _ => text,
+                            }
+                        })
                         .collect();
                     format!("{{{}}}", parts.join(" "))
-                }
+                }),
                 FmtMode::SharpV => {
                     let declared = STRUCT_FIELD_TYPES.with(|t| {
                         t.borrow()
@@ -5720,11 +6015,16 @@ fn obj_str_mode(id: u32, mode: FmtMode) -> String {
                             }
                         })
                         .collect();
-                    format!("{}{{{}}}", package_qualified(type_name), parts.join(", "))
+                    format!(
+                        "{}{{{}}}",
+                        struct_type_text(id, type_name),
+                        parts.join(", ")
+                    )
                 }
             },
             // Go prints a function value as a hex pointer; a fixed marker suffices.
             Some(HostObj::Closure { .. }) => "<func>".to_string(),
+            Some(HostObj::Shown { text, .. }) => go_str_mode(text, mode),
             // A cell is an internal box; render its contents (a captured value).
             Some(HostObj::Cell(v)) => go_str_mode(v, mode),
             Some(HostObj::ElemTagged { inner, ty }) => go_str_mode(&tag_elem_ty(inner, ty), mode),
@@ -5755,7 +6055,7 @@ fn obj_str_mode(id: u32, mode: FmtMode) -> String {
                 ty,
                 inner: Value::Undef,
             }) if underlying_ty(ty).starts_with("[]") => "[]".to_string(),
-            Some(HostObj::Named { inner, .. }) => go_str_mode(inner, mode),
+            Some(HostObj::Named { ty, inner }) => declared_text(inner, ty, mode),
             None => "<nil>".to_string(),
         }
     });
@@ -5800,11 +6100,11 @@ fn named_sharp(ty: &str, inner: &Value) -> String {
         key_ty_spelling(&under),
         elem_ty_spelling(&under),
     ) {
-        let mut rows: Vec<(String, String)> = pairs
+        let mut rows: Vec<(Value, String)> = pairs
             .iter()
             .map(|(k, v)| {
                 (
-                    go_str_mode(k, FmtMode::V),
+                    k.clone(),
                     format!("{}:{}", sharp_typed(k, &kt), sharp_typed(v, &vt)),
                 )
             })
@@ -5869,28 +6169,102 @@ fn points_at_composite(id: u32) -> bool {
 /// each pair is `(sort key, shown key, shown value)`, which differ only for a
 /// [`HostObj::MapShown`] key rendered through its `String()`.
 fn map_body(pairs: Vec<(Value, Value, Value)>, mode: FmtMode, sep: &str) -> String {
-    let mut pairs: Vec<(String, String, String)> = pairs
-        .iter()
-        .map(|(k, sk, sv)| {
-            (
-                go_str_mode(k, FmtMode::V),
-                go_str_mode(sk, mode),
-                go_str_mode(sv, mode),
-            )
-        })
-        .collect();
+    let mut pairs = pairs;
     pairs.sort_by(|a, b| map_key_cmp(&a.0, &b.0));
     pairs
-        .into_iter()
-        .map(|(_, k, v)| format!("{k}:{v}"))
+        .iter()
+        .map(|(_, k, v)| format!("{}:{}", go_str_mode(k, mode), go_str_mode(v, mode)))
         .collect::<Vec<_>>()
         .join(sep)
 }
 
-fn map_key_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => a.cmp(b),
+/// The order `fmt` prints map keys in (`internal/fmtsort`): numbers by value
+/// with NaN first, strings bytewise, `false` before `true`, structs and arrays
+/// element by element.
+fn map_key_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let plain = |v: &Value| match v {
+        Value::Obj(id) => HEAP.with(|h| match h.borrow().get(*id as usize) {
+            Some(HostObj::Named { inner, .. }) => inner.clone(),
+            Some(HostObj::F32(f)) => Value::Float(f64::from(*f)),
+            _ => v.clone(),
+        }),
+        _ => v.clone(),
+    };
+    let unsigned = |v: &Value| match v {
+        Value::Obj(id) => HEAP.with(|h| match h.borrow().get(*id as usize) {
+            Some(HostObj::U64 { val, .. }) => Some(*val),
+            _ => None,
+        }),
+        Value::Int(n) => u64::try_from(*n).ok(),
+        _ => None,
+    };
+    let parts = |v: &Value| match v {
+        Value::Obj(id) => HEAP.with(|h| match h.borrow().get(*id as usize) {
+            Some(HostObj::Struct { fields, .. }) => {
+                Some(fields.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>())
+            }
+            Some(HostObj::Slice { elems, .. }) => Some(elems.clone()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let (a, b) = (plain(a), plain(b));
+    match (&a, &b) {
+        (Value::Str(x), Value::Str(y)) => x.as_str().cmp(y.as_str()),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or_else(|| {
+            // NaN sorts before every number.
+            y.is_nan().cmp(&x.is_nan())
+        }),
+        _ => match (unsigned(&a), unsigned(&b), parts(&a), parts(&b)) {
+            (Some(x), Some(y), _, _) => x.cmp(&y),
+            (_, _, Some(x), Some(y)) => x
+                .iter()
+                .zip(&y)
+                .map(|(x, y)| map_key_cmp(x, y))
+                .find(|o| *o != Ordering::Equal)
+                .unwrap_or(Ordering::Equal),
+            _ => go_str_mode(&a, FmtMode::V).cmp(&go_str_mode(&b, FmtMode::V)),
+        },
+    }
+}
+
+/// The text of a value declared `ty`, under `%v` and `%+v`. A `float32` and an
+/// unsigned 64-bit integer do not carry their width, so a struct field, element
+/// or map entry of one is printed by its declared type.
+fn declared_text(v: &Value, ty: &str, mode: FmtMode) -> String {
+    let under = underlying_ty(ty);
+    match (v, under.as_str()) {
+        (Value::Float(f), "float32") => return format_float32(*f as f32),
+        (Value::Int(n), "uint64" | "uint" | "uintptr") => return (*n as u64).to_string(),
+        _ => {}
+    }
+    let Some(elem) = elem_ty_spelling(&under) else {
+        return go_str_mode(v, mode);
+    };
+    if let Some(mut pairs) = map_pairs(v) {
+        let key = key_ty_spelling(&under).unwrap_or_default();
+        pairs.sort_by(|a, b| map_key_cmp(&a.0, &b.0));
+        let body: Vec<String> = pairs
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}:{}",
+                    declared_text(k, &key, mode),
+                    declared_text(v, &elem, mode)
+                )
+            })
+            .collect();
+        return format!("map[{}]", body.join(" "));
+    }
+    match slice_elems(v) {
+        Some(es) => {
+            let body: Vec<String> = es.iter().map(|e| declared_text(e, &elem, mode)).collect();
+            format!("[{}]", body.join(" "))
+        }
+        None => go_str_mode(v, mode),
     }
 }
 
@@ -6296,6 +6670,7 @@ fn is_string_kind(v: &Value) -> bool {
     };
     HEAP.with(|h| match h.borrow().get(*id as usize) {
         Some(HostObj::Named { ty, inner }) => ty != PRINT_TEXT_TY && matches!(inner, Value::Str(_)),
+        Some(HostObj::Shown { operand, .. }) => is_string_kind(operand),
         _ => false,
     })
 }
@@ -6500,6 +6875,13 @@ fn sprintf(args: &[Value]) -> String {
             continue;
         };
         next += 1;
+        let shown = shown_parts(v).map(|(text, operand)| {
+            match !spec.sharp && matches!(verb, 'v' | 'w' | 's' | 'q' | 'x' | 'X') {
+                true => text,
+                false => operand,
+            }
+        });
+        let v = shown.as_ref().unwrap_or(v);
 
         match verb {
             // `%T` is the operand's type, not its value.
@@ -6684,13 +7066,12 @@ fn distribute_v(v: &Value, spec: &Spec) -> Option<String> {
         return Some(format!("[{}]", body.join(" ")));
     }
     if let Some(pairs) = map_pairs(v) {
-        // Sorted on the plain `%v` spelling of the key, as `fmt` orders map
-        // output by key value rather than by the padded text.
-        let mut rows: Vec<(String, String)> = pairs
+        // Ordered by key value rather than by the padded text.
+        let mut rows: Vec<(Value, String)> = pairs
             .iter()
             .map(|(k, val)| {
                 (
-                    go_str(k),
+                    k.clone(),
                     format!("{}:{}", render_v(k, spec), render_v(val, spec)),
                 )
             })
@@ -6768,7 +7149,11 @@ fn render_verb(v: &Value, verb: char, spec: &Spec, depth: usize) -> String {
         Value::Obj(id) if depth == 0 && pointer_to_composite(v) => ("&", Value::Obj(follow(*id))),
         _ => ("", v.clone()),
     };
-    let unnamed = unname(&pointee);
+    let mut unnamed = unname(&pointee);
+    // `%c`, `%q` and `%U` read an unsigned integer as a code point.
+    if let (Some(n), 'c' | 'q' | 'U') = (unbox_u64(&unnamed), verb) {
+        unnamed = Value::Int(n as i64);
+    }
     let v = &unnamed;
     if matches!(verb, 's' | 'q' | 'x' | 'X') {
         if let Some(b) = slice_bytes(v) {
@@ -6792,11 +7177,11 @@ fn render_verb(v: &Value, verb: char, spec: &Spec, depth: usize) -> String {
         // `fmt` orders map output by the *key values*, then renders each key and
         // value with the verb — so the sort reads the plain `%v` spelling, which
         // a bad-verb wrapper around the rendered key would otherwise scramble.
-        let mut rows: Vec<(String, String)> = pairs
+        let mut rows: Vec<(Value, String)> = pairs
             .iter()
             .map(|(k, val)| {
                 (
-                    go_str(k),
+                    k.clone(),
                     format!(
                         "{}:{}",
                         render_verb(k, verb, spec, depth + 1),

@@ -178,10 +178,9 @@ type-argument brackets are consumed and dropped, and the dynamically-typed value
 model runs one erased body for every instantiation. A call to a generic
 function hands the callee its type arguments through a side channel, which the
 prologue binds to hidden locals; the body's `T(x)` conversions, `var z T` zero
-values and `make([]T, n)` read them (a method of a generic *type* is not told
-its receiver's arguments, so there `T(x)` is the identity and `var z T` stays
-nil, treated as the additive identity so a generic accumulator matches Go for
-int/float/string). **Closures capture by reference**:
+values and `make([]T, n)` read them. A method of a generic *type* reads them off
+its receiver, where the literal that built the value recorded them, and `%T`
+names them (`main.Pair[string,int]`). **Closures capture by reference**:
 a variable captured by a nested closure is boxed in a shared heap cell, so a
 closure's writes are seen by the enclosing scope and by sibling closures (loop
 variables keep Go 1.22 per-iteration value semantics and are not boxed).
@@ -408,45 +407,14 @@ superset):
   of calling the runtime's `clone`.
   `fmt`/`strings`/`strconv`/`math`/`sort`/`os` are provided by the native
   runtime layer instead.
-- **A method of a generic type is not told its type arguments** — `var zero
-  T; x != zero` in `func (s *Stack[T]) Pop() T`, and `T(x)` there, see no
-  instantiated type (a generic *function* is told; see BUGS.md). Needs the
-  type arguments carried on the value.
-- **`uint64` loses its signedness through an `any` parameter.** `uint64`, `uint`
-  and `uintptr` are correct on their own: `/`, `%`, `>>`, the ordered
-  comparisons and the conversion to a float are done unsigned, and `fmt` prints
-  the unsigned digits for `%d`/`%v`/`%x`/`%o`/`%b` — including through slice
-  elements, map values and struct fields. As with `float32`, the width is read
-  from the static type at the `fmt` call site, so a value that has passed
-  through an `any`/interface parameter prints as its signed `i64`. The narrower
-  widths — `int8`/`int16`/`int32`, `uint8`/`uint16`/`uint32`, `byte`, `rune` —
-  wrap at their declared width through `++`, compound assignment, binary and
-  unary operators, struct fields, slice elements and function results.
-- **Two interfaces holding two integer *widths* compare equal.** Interface `==`
-  is decided by dynamic type before value, so `any(1) == any(1.0)` is false, so
-  is `any(1) == any("1")`, so are two struct types with the same field, and an
-  interface holding a nil slice is not equal to `nil`. Only the integer widths
-  are left: `int`, `int64`, `uint`, `byte` and `rune` are all one 64-bit value
-  and all name `int`, so `any(97) == any(byte(97))` is true where Go says false.
-  It wants the same value-side type tag `float32` and `uint64` do
-  (see [`BUGS.md`](BUGS.md)).
-- **`float32` loses its width through an `any` parameter or a nested struct
-  field.** Arithmetic runs at 32-bit width and `fmt` prints the 32-bit shortest
-  decimal for a statically-`float32` operand (including `[]float32`,
-  `map[K]float32` and the operand struct's own fields), but the width is read
-  from the static type at the `fmt` call site, so it does not survive erasure.
-- **A defined type reached through a type parameter or inside a struct field or
-  map value prints bare.** A defined value converted to an interface carries its
-  type name, so methods dispatch through the interface, type switches and
-  assertions match it, `==` compares type then value, and `fmt` prints it — and
-  a `[]T` of it, a method result of its type, and an element of a defined slice
-  of it — through `String()` / `Error()`. A generic parameter is erased
-  to its constraint and a nested field is formatted by the host, so
-  `show[T any](Weekday(3))` prints `3` where Go prints the method's text (see
-  [`BUGS.md`](BUGS.md)).
-- **`%T` of an empty map describes it from its contents**, so `map[string]int{}`
-  prints as `map[interface {}]interface {}`. A map whose written type mentions a
-  defined type is named exactly even when empty; a slice always is.
+- **A generic function called through a function value, or by `go` / `defer`,
+  is not told its type arguments**, so `var zero T` there is nil. A written
+  generic type is erased to its bare name, so an assertion cannot tell
+  `*Node[int]` from `*Node[float64]` (see [`BUGS.md`](BUGS.md)).
+- **A defined type in a map nested inside a struct field or slice element prints
+  bare.** `fmt` renders a value through its `String()` / `Error()` as an
+  operand, an element, an interface value and an exported field; a nested map is
+  formatted by the host, which cannot call the method (see [`BUGS.md`](BUGS.md)).
 - **An unassigned code point prints literally where Go escapes it**, so `%q` of
   `0x378` is the raw rune rather than its `͸` escape. `unicode.IsPrint`'s
   other three non-printable classes (the controls, the separators and the

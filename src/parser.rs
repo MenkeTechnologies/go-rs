@@ -644,6 +644,7 @@ impl Parser {
                 name,
                 fields,
                 embedded,
+                type_params: Vec::new(),
             });
         }
         // Register anonymous interface types (`interface{ Unwrap() error }` in a
@@ -867,9 +868,11 @@ impl Parser {
         // is a parameter name. `type mySlice []int` and `type myArr [3]int`
         // open the *base* type with the same token, and eating those brackets
         // would leave the base as its element type — `mySlice` over `int`.
-        if bracket_opens_type_params(&self.tokens, self.pos) {
-            self.skip_type_brackets()?;
-        }
+        let type_params = if bracket_opens_type_params(&self.tokens, self.pos) {
+            self.type_param_list()?.1
+        } else {
+            Vec::new()
+        };
         // A defined type over a non-struct base: `type Weekday int`,
         // `type Celsius float64`, `type ID string`. It has no fields and no
         // method set of its own, so it declares nothing the program needs beyond
@@ -897,6 +900,7 @@ impl Parser {
                     name,
                     fields,
                     embedded,
+                    type_params,
                 })))
             }
         }
@@ -1827,11 +1831,13 @@ impl Parser {
             return self.var_spec_multi(names, line);
         }
         let name = names.into_iter().next().expect("ident_list is non-empty");
+        let ty_start = self.pos;
         let (ty, array_len) = self.var_decl_type()?;
         let init = if self.eat(&Tok::Assign) {
             Some(self.expr()?)
         } else {
             self.bare_array_init(&ty, array_len)
+                .or_else(|| self.instantiated_zero(ty_start, ty.as_deref()?))
         };
         Ok(Stmt::Var {
             name,
@@ -1871,6 +1877,25 @@ impl Parser {
             ));
         }
         Ok((Some(self.type_name()?), None))
+    }
+
+    /// The zero of an instantiated generic struct type written at token
+    /// `start` (`var s Stack[int]`, `new(Stack[int])`): the empty literal, which
+    /// records the type arguments the erased `ty` no longer names. `None` for
+    /// any other type.
+    fn instantiated_zero(&mut self, start: usize, ty: &str) -> Option<Expr> {
+        let bracket = self.tokens.get(start + 1).map(|t| &t.kind);
+        if !matches!(bracket, Some(Tok::LBracket)) || !self.struct_names.contains(ty) {
+            return None;
+        }
+        let save = std::mem::replace(&mut self.pos, start + 1);
+        let targs = self.type_args();
+        self.pos = save;
+        let lit = Expr::StructLit {
+            type_name: ty.to_string(),
+            fields: Vec::new(),
+        };
+        Some(with_targs(lit, targs.ok()?))
     }
 
     /// Bare `var x [N]T` → an N-element array of the element zero value.
@@ -1957,11 +1982,28 @@ impl Parser {
         // `var a, b = f()` — one multi-value right-hand side destructured over
         // the whole name list, exactly like `a, b := f()`.
         if values.len() == 1 && names.len() > 1 {
-            return Ok(Stmt::Short {
-                names,
+            let Some(ty) = ty else {
+                return Ok(Stmt::Short {
+                    names,
+                    values,
+                    line,
+                });
+            };
+            // A written type is every name's own, whatever the call returns:
+            // `var v, err any = f()` declares two `any`s.
+            let tmps: Vec<String> = names.iter().map(|n| format!("$var_{n}")).collect();
+            let mut decls = vec![Stmt::Short {
+                names: tmps.clone(),
                 values,
                 line,
-            });
+            }];
+            decls.extend(names.into_iter().zip(tmps).map(|(name, tmp)| Stmt::Var {
+                name,
+                ty: Some(ty.clone()),
+                init: Some(Expr::Ident(tmp)),
+                line,
+            }));
+            return Ok(Stmt::Block(decls));
         }
         if !values.is_empty() && values.len() != names.len() {
             return Err(format!(
@@ -2730,12 +2772,13 @@ impl Parser {
                         // `F[int](x)`: keep the written type arguments for the
                         // call. Anything else erases them.
                         let save = self.pos;
+                        let mut targs = Vec::new();
                         match self.type_args() {
                             Ok(targs) if matches!(self.peek(), Tok::LParen) => {
                                 e = Expr::Instantiate { name: base, targs };
                                 continue;
                             }
-                            Ok(_) => {}
+                            Ok(args) => targs = args,
                             Err(_) => {
                                 self.pos = save;
                                 self.skip_type_brackets()?;
@@ -2743,7 +2786,7 @@ impl Parser {
                         }
                         // `Stack[int]{ … }` — a generic struct composite literal.
                         if matches!(self.peek(), Tok::LBrace) && self.struct_names.contains(&base) {
-                            e = self.struct_literal(base)?;
+                            e = with_targs(self.struct_literal(base)?, targs);
                         } else if matches!(self.peek(), Tok::LBrace) {
                             // `Pair[int]{ … }` over a slice, array or map base —
                             // the base's literal under the defined name, as for a
@@ -3432,7 +3475,9 @@ impl Parser {
         // which has every linked package's types, zeroes it as a struct or as
         // whatever else it turns out to be.
         let imported = ty.contains('.') && ty.starts_with(|c: char| c.is_alphabetic() || c == '_');
-        let inner = if imported || self.struct_names.contains(&ty) {
+        let inner = if let Some(zero) = self.instantiated_zero(start, &ty) {
+            zero
+        } else if imported || self.struct_names.contains(&ty) {
             Expr::StructLit {
                 type_name: ty,
                 fields: Vec::new(),
@@ -3841,6 +3886,25 @@ fn exact_const_literal(e: &Expr, consts: &HashMap<String, i128>) -> Option<Expr>
         spread: false,
         line: 0,
     })
+}
+
+/// Record the type arguments a generic struct literal was written with, as a
+/// [`crate::ast::TARGS_FIELD`] entry the compiler takes out of the fields.
+fn with_targs(lit: Expr, targs: Vec<String>) -> Expr {
+    match lit {
+        Expr::StructLit {
+            type_name,
+            mut fields,
+        } if !targs.is_empty() => {
+            let inst = Expr::Instantiate {
+                name: type_name.clone(),
+                targs,
+            };
+            fields.push((Some(crate::ast::TARGS_FIELD.to_string()), inst));
+            Expr::StructLit { type_name, fields }
+        }
+        lit => lit,
+    }
 }
 
 /// The zero-value expression for a Go element type (drives `make([]T, n)` fill).

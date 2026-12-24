@@ -143,6 +143,9 @@ pub struct StructDecl {
     /// name is their type's — the ones that promote fields and methods. A named
     /// field whose name happens to be its type's (`Kind Kind`) is not one.
     pub embedded: Vec<String>,
+    /// A generic type's parameter names (`type Pair[K, V any] struct`), which
+    /// its field types spell.
+    pub type_params: Vec<String>,
 }
 
 impl StructDecl {
@@ -660,7 +663,7 @@ pub fn func_type_spelling(params: &[String], variadic: bool, results: &[String])
 
 /// Split a type list at its top-level `, ` separators — a comma nested in a
 /// bracket, parenthesis or brace belongs to the type it is in.
-fn split_type_list(s: &str) -> Vec<String> {
+pub fn split_type_list(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
@@ -681,6 +684,10 @@ fn split_type_list(s: &str) -> Vec<String> {
     }
     out
 }
+
+/// The key of the pseudo-field a generic struct literal carries its written type
+/// arguments in, as an [`Expr::Instantiate`]: `Stack[int]{…}`.
+pub const TARGS_FIELD: &str = "$targs";
 
 /// The signature of a function type spelled by [`func_type_spelling`], or
 /// `None` when `ty` is not one.
