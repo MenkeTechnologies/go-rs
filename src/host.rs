@@ -417,7 +417,9 @@ pub const GTARG: u16 = 1009;
 /// a typed nil slice or map, or `undef` when the name says nothing.
 pub const GZERO_OF: u16 = 1010;
 /// `[slice, n, "elemTy"]` → `[n]T(slice)`: a fresh array of the slice's first
-/// `n` elements (each copied as a value of `elemTy`). A shorter slice panics.
+/// `n` elements (each copied as a value of `elemTy`). `[slice, n]` →
+/// `(*[n]T)(slice)`: a pointer sharing the slice's backing. A shorter slice
+/// panics.
 pub const GSLICE_TO_ARRAY: u16 = 1011;
 /// `[value, "type"]` → the value, tagged with its static pointer or channel
 /// type only when it is nil, so `%#v` and `%T` can name the nil's type. A
@@ -5131,6 +5133,18 @@ fn b_slice_to_array(vm: &mut VM, argc: u8) -> Value {
         Some(Value::Obj(id)) => *id,
         _ => 0,
     };
+    // The two-operand form is `(*[N]T)(s)`: a pointer to an array sharing the
+    // slice's backing.
+    if args.len() == 2 {
+        let (backing, offset, _) = slice_backing(id).unwrap_or((id, 0, 0));
+        let target = heap_alloc(HostObj::SliceView {
+            backing,
+            offset,
+            len: n,
+            cap: n,
+        });
+        return Value::Obj(heap_alloc(HostObj::Ptr { target }));
+    }
     let elems: Vec<Value> = (0..n)
         .map(|i| value_copy(slice_get(id, i).unwrap_or(Value::Undef), &elem_ty))
         .collect();

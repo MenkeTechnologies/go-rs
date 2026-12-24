@@ -12,7 +12,9 @@
 //! be expressed in portable Go. Everything else is loaded from source.
 
 use crate::ast::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Packages provided by native host builtins (the runtime/syscall boundary) —
 /// left as package selectors for the compiler, never loaded from source.
@@ -48,12 +50,6 @@ const INTRINSICS: &[(&str, &str)] = &[
 /// (`interface{Unwrap}`), which names a method set rather than a package's type.
 fn is_anon_iface(name: &str) -> bool {
     name.starts_with("interface{")
-}
-
-/// The default local name of an import path — its last segment
-/// (`unicode/utf8` → `utf8`).
-fn import_alias(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// Resolve, parse, qualify, and merge every (source) package imported by `main`
@@ -1237,6 +1233,54 @@ fn method_reach(prog: &Program, ty: &str, method: &str, depth: usize) -> Option<
     })
 }
 
+thread_local! {
+    /// Every package parsed so far, by import path: a composite literal of an
+    /// imported type asks for its declarations before the linker loads it.
+    static PARSED: RefCell<HashMap<String, Rc<Program>>> = RefCell::new(HashMap::new());
+}
+
+/// Resolve and parse package `path`, unqualified.
+fn parse_package(path: &str) -> Result<Rc<Program>, String> {
+    if let Some(p) = PARSED.with(|c| c.borrow().get(path).cloned()) {
+        return Ok(p);
+    }
+    let src = resolve_source(path)
+        .ok_or_else(|| format!("go-rs: cannot find package `{path}` (not vendored)"))?;
+    let prog = Rc::new(crate::parse(&src).map_err(|e| format!("{e} (in package `{path}`)"))?);
+    PARSED.with(|c| c.borrow_mut().insert(path.to_string(), Rc::clone(&prog)));
+    Ok(prog)
+}
+
+/// The base of `type name <base>` in package `path`, spelled as a file importing
+/// the package as `alias` would write it. `None` when `name` is declared over a
+/// struct or an interface, or not at all.
+pub fn defined_base(path: &str, alias: &str, name: &str) -> Option<String> {
+    if NATIVE.contains(&path) {
+        return None;
+    }
+    let pkg = parse_package(path).ok()?;
+    let find = |n: &str| pkg.defined.iter().find(|(d, _)| d == n).map(|(_, b)| b);
+    let mut base = find(name)?;
+    while let Some(next) = find(base).filter(|n| *n != base) {
+        base = next;
+    }
+    let own = pkg
+        .types
+        .iter()
+        .map(|t| t.name.clone())
+        .chain(pkg.interfaces.iter().map(|i| i.name.clone()))
+        .chain(pkg.defined.iter().map(|(n, _)| n.clone()))
+        .collect();
+    let q = Qualifier {
+        path: alias.to_string(),
+        own,
+        aliases: HashMap::new(),
+        natives: HashMap::new(),
+        source_half: HashMap::new(),
+    };
+    Some(q.qual_type(base))
+}
+
 /// Load `path` and its (source) imports depth-first, qualifying each package's
 /// names, recording load order (dependencies before dependents).
 fn load_recursive(
@@ -1247,9 +1291,7 @@ fn load_recursive(
     if NATIVE.contains(&path) || loaded.contains_key(path) {
         return Ok(());
     }
-    let src = resolve_source(path)
-        .ok_or_else(|| format!("go-rs: cannot find package `{path}` (not vendored)"))?;
-    let mut prog = crate::parse(&src)?;
+    let mut prog = parse_package(path)?.as_ref().clone();
     // Load this package's own imports first.
     for dep in prog.imports.clone() {
         load_recursive(&dep, loaded, order)?;
@@ -1276,7 +1318,9 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
             }
         }
         for t in &prog.types {
-            own.insert(t.name.clone());
+            if !is_anon_struct(&t.name) {
+                own.insert(t.name.clone());
+            }
         }
         for (name, _) in &prog.defined {
             own.insert(name.clone());
@@ -1300,11 +1344,15 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
             }
         }
     }
-    // alias → import path, for source packages only (native stay as selectors).
+    // alias → import path. A native package stays a selector on its own name,
+    // which is what the compiler resolves, whatever name the file binds it to.
     let mut aliases: HashMap<String, String> = HashMap::new();
-    for p in &prog.imports {
-        if !NATIVE.contains(&p.as_str()) {
-            aliases.insert(import_alias(p).to_string(), p.clone());
+    let mut natives: HashMap<String, String> = HashMap::new();
+    for (name, p) in &prog.import_names {
+        if NATIVE.contains(&p.as_str()) {
+            natives.insert(name.clone(), p.clone());
+        } else {
+            aliases.insert(name.clone(), p.clone());
         }
     }
     // alias → the names a native package declares in Go source instead
@@ -1312,37 +1360,32 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
     // like a source package's, and every other name stays a host selector.
     let mut source_half: HashMap<String, &'static [&'static str]> = HashMap::new();
     for p in &prog.imports {
-        if p == "sort" {
-            source_half.insert(import_alias(p).to_string(), SORT_SOURCE);
-        }
-        if p == "strings" {
-            source_half.insert(import_alias(p).to_string(), STRINGS_SOURCE);
-        }
-        if p == "math" {
-            source_half.insert(import_alias(p).to_string(), MATH_SOURCE);
-        }
-        if p == "strconv" {
-            source_half.insert(import_alias(p).to_string(), STRCONV_SOURCE);
-        }
-        if p == "os" {
-            source_half.insert(import_alias(p).to_string(), OS_SOURCE);
-        }
-        if p == "fmt" {
-            source_half.insert(import_alias(p).to_string(), FMT_SOURCE);
-        }
+        let names = match p.as_str() {
+            "sort" => SORT_SOURCE,
+            "strings" => STRINGS_SOURCE,
+            "math" => MATH_SOURCE,
+            "strconv" => STRCONV_SOURCE,
+            "os" => OS_SOURCE,
+            "fmt" => FMT_SOURCE,
+            _ => continue,
+        };
+        source_half.insert(p.clone(), names);
     }
 
     let q = Qualifier {
         path: path.to_string(),
         own,
         aliases,
+        natives,
         source_half,
     };
 
     // Qualify declarations (only for imported packages) and rewrite references
     // (always) — types, then funcs, then package-init statements.
     for t in &mut prog.types {
-        if rename {
+        if is_anon_struct(&t.name) {
+            t.name = q.qual_type(&t.name);
+        } else if rename {
             t.name = q.qual(&t.name);
         }
         for f in &mut t.fields {
@@ -1413,11 +1456,88 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
     }
 }
 
+/// Rewrite each type name (`T`, `pkg.T`) in the type string `ty` with `f`. The
+/// field names of an anonymous struct are not types and are left alone, and an
+/// anonymous interface is a method set, the same type in every package.
+fn map_type_names(ty: &str, f: &dyn Fn(&str) -> String) -> String {
+    /// The byte length of the `{ … }` group `s` starts with.
+    fn braces(s: &str) -> usize {
+        let mut depth = 0;
+        for (i, c) in s.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        s.len()
+    }
+    let word_len = |s: &str| {
+        s.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(s.len())
+    };
+    let starts_word = |s: &str| s.starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let mut out = String::with_capacity(ty.len());
+    let mut rest = ty;
+    while let Some(c) = rest.chars().next() {
+        if let Some(body) = rest.strip_prefix("struct{") {
+            let end = braces(&rest[6..]) - 2;
+            let mut fields = Vec::new();
+            let (mut depth, mut from) = (0i32, 0);
+            let inner = &body[..end];
+            for (i, c) in inner.char_indices().chain([(inner.len(), ';')]) {
+                match c {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth -= 1,
+                    ';' if depth == 0 => {
+                        let field = inner[from..i].trim();
+                        fields.push(match field.split_once(' ') {
+                            Some((name, t)) => format!("{name} {}", map_type_names(t, f)),
+                            None => field.to_string(),
+                        });
+                        from = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(&format!("struct{{{}}}", fields.join("; ")));
+            rest = &body[end + 1..];
+        } else if rest.starts_with("interface{") {
+            let n = "interface".len();
+            let end = n + braces(&rest[n..]);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if starts_word(rest) {
+            let mut n = word_len(rest);
+            if rest[n..].starts_with('.') && starts_word(&rest[n + 1..]) {
+                n += 1 + word_len(&rest[n + 1..]);
+            }
+            out.push_str(&f(&rest[..n]));
+            rest = &rest[n..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Whether `name` is the parser's name for an anonymous struct type, which is
+/// identified by its fields rather than by the package that writes it.
+fn is_anon_struct(name: &str) -> bool {
+    name.starts_with("struct{")
+}
+
 /// Name-qualification walker for one package.
 struct Qualifier {
     path: String,
     own: HashSet<String>,
     aliases: HashMap<String, String>,
+    /// The name the file binds each native package to → the package's own.
+    natives: HashMap<String, String>,
     source_half: HashMap<String, &'static [&'static str]>,
 }
 
@@ -1426,26 +1546,20 @@ impl Qualifier {
         format!("{}.{}", self.path, name)
     }
 
-    /// Qualify a type string: `*T`/`[]T`/`map[K]V` keep their shape; a bare own
-    /// type or an `alias.T` reference is rewritten.
+    /// Qualify every type name a type string mentions — an own type, or an
+    /// `alias.T` of an imported package — at any depth: `map[string][]T`,
+    /// `func(*T) error`, `chan struct{ p T }`.
     fn qual_type(&self, ty: &str) -> String {
-        if let Some(rest) = ty.strip_prefix('*') {
-            return format!("*{}", self.qual_type(rest));
-        }
-        if let Some(rest) = ty.strip_prefix("[]") {
-            return format!("[]{}", self.qual_type(rest));
-        }
-        // `[N]T` — the length is part of the type and is kept verbatim; only the
-        // element name is a candidate for qualification.
-        if let (Some(rest), Some(n)) = (crate::ast::array_elem_ty(ty), crate::ast::array_len_of(ty))
-        {
-            return format!("[{n}]{}", self.qual_type(rest));
-        }
-        // `alias.T` — a type from an imported source package.
-        if let Some((a, t)) = ty.split_once('.') {
+        map_type_names(ty, &|name| self.qual_type_name(name))
+    }
+
+    /// Qualify one type name, `T` or `alias.T`.
+    fn qual_type_name(&self, name: &str) -> String {
+        if let Some((a, t)) = name.split_once('.') {
             if let Some(p) = self.aliases.get(a) {
                 return format!("{p}.{t}");
             }
+            let a = self.natives.get(a).map_or(a, String::as_str);
             // `os.PathError` / `os.FileMode`: aliases of `io/fs` types.
             if self
                 .source_half
@@ -1456,11 +1570,12 @@ impl Qualifier {
                     return target.to_string();
                 }
             }
+            return format!("{a}.{t}");
         }
-        if self.own.contains(ty) {
-            return self.qual(ty);
+        if self.own.contains(name) {
+            return self.qual(name);
         }
-        ty.to_string()
+        name.to_string()
     }
 
     fn stmts(&self, body: &mut [Stmt], bound: &mut HashSet<String>) {
@@ -1636,7 +1751,10 @@ impl Qualifier {
 
     fn expr(&self, e: &mut Expr, bound: &HashSet<String>) {
         match e {
-            Expr::Instantiate { name, .. } => {
+            Expr::Instantiate { name, targs } => {
+                for t in targs {
+                    *t = self.qual_type(t);
+                }
                 if !bound.contains(name) && self.own.contains(name) {
                     *name = self.qual(name);
                 }
@@ -1645,15 +1763,19 @@ impl Qualifier {
             Expr::Ident(n) => {
                 if !bound.contains(n) && self.own.contains(n) {
                     *n = self.qual(n);
-                } else if n.starts_with('*') {
-                    // The conversion `(*T)(x)`, parsed as a call of `*T`.
+                } else if n.contains(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+                    // The conversion `(*T)(x)` or `[]T(x)`, parsed as a call of
+                    // the type's text.
                     *n = self.qual_type(n);
                 }
             }
             // `alias.field` on an imported source package → a qualified identifier.
             Expr::Selector { recv, field } => {
-                if let Expr::Ident(a) = recv.as_ref() {
+                if let Expr::Ident(a) = recv.as_mut() {
                     if !bound.contains(a) {
+                        if let Some(p) = self.natives.get(a) {
+                            a.clone_from(p);
+                        }
                         if let Some(p) = self.aliases.get(a) {
                             *e = Expr::Ident(format!("{p}.{field}"));
                             return;
@@ -1723,17 +1845,20 @@ impl Qualifier {
                 }
             }
             Expr::Make {
+                elem_ty,
                 len,
                 cap,
                 elem_zero,
                 ..
             } => {
+                *elem_ty = self.qual_type(elem_ty);
                 for b in [len, cap].into_iter().flatten() {
                     self.expr(b, bound);
                 }
                 self.expr(elem_zero, bound);
             }
-            Expr::MakeChan { cap, .. } => {
+            Expr::MakeChan { cap, elem_ty } => {
+                *elem_ty = self.qual_type(elem_ty);
                 if let Some(c) = cap {
                     self.expr(c, bound);
                 }
@@ -1741,10 +1866,14 @@ impl Qualifier {
             Expr::Recv { chan } => self.expr(chan, bound),
             Expr::FuncLit {
                 params,
+                results,
                 result_names,
                 body,
                 ..
             } => {
+                for r in results {
+                    *r = self.qual_type(r);
+                }
                 let mut inner = bound.clone();
                 inner.extend(result_names.iter().cloned());
                 for p in params {
@@ -1824,7 +1953,7 @@ fn read_package_dir(dir: &std::path::Path) -> Option<String> {
     if files.is_empty() {
         return None;
     }
-    // Split each file into its imports and its remaining body; the package is
+    // Split each file into its import specs and its remaining body; the package is
     // then re-emitted as one clause + one deduplicated import block + all bodies.
     let mut imports: Vec<String> = Vec::new();
     let mut bodies = String::new();
@@ -1842,7 +1971,7 @@ fn read_package_dir(dir: &std::path::Path) -> Option<String> {
     }
     let mut out = String::from("package pkg\n");
     for i in &imports {
-        out.push_str(&format!("import \"{i}\"\n"));
+        out.push_str(&format!("import {i}\n"));
     }
     out.push_str(&bodies);
     Some(out)
@@ -2042,7 +2171,7 @@ fn is_known_arch(s: &str) -> bool {
     )
 }
 
-/// Split a Go source file into its import paths and the body without the
+/// Split a Go source file into its import specs and the body without the
 /// `package` clause or `import` declarations (line-based; relies on the
 /// gofmt'd one-declaration-per-line layout of stdlib source).
 fn split_file(src: &str) -> (Vec<String>, String) {
@@ -2061,14 +2190,14 @@ fn split_file(src: &str) -> (Vec<String>, String) {
                 if lt == ")" {
                     break;
                 }
-                if let Some(p) = import_path_in(lt) {
+                if let Some(p) = import_spec_in(lt) {
                     imports.push(p);
                 }
             }
             continue;
         }
         if let Some(rest) = t.strip_prefix("import ") {
-            if let Some(p) = import_path_in(rest) {
+            if let Some(p) = import_spec_in(rest) {
                 imports.push(p);
             }
             continue;
@@ -2079,11 +2208,12 @@ fn split_file(src: &str) -> (Vec<String>, String) {
     (imports, body)
 }
 
-/// Extract the quoted path from an import spec line (`_ "x"`, `alias "x"`, `"x"`).
-fn import_path_in(line: &str) -> Option<String> {
+/// The import spec a line holds (`_ "x"`, `alias "x"`, `"x"`), without what
+/// follows it.
+fn import_spec_in(line: &str) -> Option<String> {
     let start = line.find('"')?;
     let end = line[start + 1..].find('"')? + start + 1;
-    Some(line[start + 1..end].to_string())
+    Some(line[..=end].trim().to_string())
 }
 
 fn goroot_from_go() -> Option<String> {

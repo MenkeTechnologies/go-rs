@@ -15,6 +15,9 @@ pub struct Program {
     pub package: String,
     /// Imported package paths, in source order (e.g. `"fmt"`).
     pub imports: Vec<String>,
+    /// The name each import binds in this file and the path it names: the
+    /// written alias (`import str "strings"`), else the package's own name.
+    pub import_names: Vec<(String, String)>,
     /// `type T struct { … }` declarations.
     pub types: Vec<StructDecl>,
     /// `type I interface { … }` declarations (method-set names).

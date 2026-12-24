@@ -134,6 +134,11 @@ impl Tok {
     /// True when this token, as the last on a line, triggers Go's automatic
     /// semicolon insertion.
     fn ends_statement(&self) -> bool {
+        // `case` is a keyword to Go, so a line ending in it goes on; it is a
+        // plain identifier token here.
+        if matches!(self, Tok::Ident(n) if n == "case") {
+            return false;
+        }
         matches!(
             self,
             Tok::Ident(_)

@@ -7185,9 +7185,12 @@ impl Compiler {
             // every pointer. A pointer to any other type keeps its operand's
             // type: a struct handle carries its own type name, which a
             // conversion to another struct type over it does not change.
+            Expr::Call { func, args, .. } if matches!(&**func, Expr::Ident(n) if n == "$new") => {
+                args.first().map(|a| self.pointee_ty(a)).unwrap_or_default()
+            }
             Expr::Call { func, args, .. } if ptr_conversion(func, args).is_some() => {
                 let (ty, x) = ptr_conversion(func, args).unwrap_or(("", e));
-                match self.is_scalar_defined_ptr(ty) {
+                match self.is_scalar_defined_ptr(ty) || self.slice_to_array_ptr(ty, x).is_some() {
                     true => base_type(ty),
                     false => self.type_name(x),
                 }
@@ -7202,6 +7205,7 @@ impl Compiler {
                 Expr::Ident(name)
                     if name.starts_with("[]")
                         || name.starts_with("map[")
+                        || is_written_ref_type(name)
                         || array_elem_ty(name).is_some() =>
                 {
                     name.clone()
@@ -7810,6 +7814,20 @@ impl Compiler {
         })
     }
 
+    /// The array length of `(*[N]T)(x)` when `x` is a slice rather than a
+    /// pointer already.
+    fn slice_to_array_ptr(&self, ty: &str, x: &Expr) -> Option<usize> {
+        let n = array_len_of(&self.underlying(&base_type(ty)))?;
+        let from_slice = self.static_ptr_ty(x).is_none()
+            && self.underlying(&self.type_name(x)).starts_with("[]");
+        from_slice.then_some(n)
+    }
+
+    /// Whether `e` is itself a pointer.
+    fn is_struct_ptr(&self, e: &Expr) -> bool {
+        self.static_ptr_ty(e).is_some()
+    }
+
     /// The type `&rhs` points at. `new(T)` of a basic `T` is parsed as `&` of
     /// the zero literal, which names no type, so a bare literal takes its
     /// default type (`new(int)` is a `*int`).
@@ -7833,6 +7851,9 @@ impl Compiler {
                 rhs,
             } => Some(format!("*{}", self.pointee_ty(rhs))),
             Expr::Ident(n) => self.ptr_types.get(n).cloned(),
+            Expr::Call { func, args, .. } if matches!(&**func, Expr::Ident(n) if n == "$new") => {
+                args.first().map(|a| format!("*{}", self.pointee_ty(a)))
+            }
             Expr::Call { .. } => self
                 .call_result_types(e)
                 .first()
@@ -8567,6 +8588,24 @@ impl Compiler {
             self.explicit_targs = None;
             return r;
         }
+        // `new(expr)`: a pointer to a variable of its own holding the value.
+        if let (Expr::Ident(n), [init]) = (func, args) {
+            if n == "$new" {
+                let ty = self.pointee_ty(init);
+                self.emit_value(init)?;
+                let mark = if self.is_struct_ptr(init) {
+                    host::GCELL_NEW
+                } else if self.structs.contains(&ty) {
+                    host::GPTR_MARK
+                } else if self.is_scalar_ty(&ty) || ty.is_empty() {
+                    host::GCELL_NEW
+                } else {
+                    host::GPTR_TO
+                };
+                self.b.emit(Op::CallBuiltin(mark, 1), line);
+                return Ok(());
+            }
+        }
         // `T(x)` where `T` is a type parameter: a conversion to whatever type
         // the call site resolved `T` to (the identity when it could not).
         if let Expr::Ident(n) = func {
@@ -8983,8 +9022,26 @@ impl Compiler {
         if let Expr::Ident(name) = func {
             // `(*T)(x)` converts a pointer without touching it; only its
             // static type changes ([`ptr_conversion`]).
-            if let Some((_, x)) = ptr_conversion(func, args) {
-                return self.expr(x);
+            if let Some((ty, x)) = ptr_conversion(func, args) {
+                self.expr(x)?;
+                // `(*[N]T)(s)` points at the first `N` elements of the slice's
+                // own backing array.
+                if let Some(n) = self.slice_to_array_ptr(ty, x) {
+                    self.b.emit(Op::LoadInt(n as i64), line);
+                    self.b.emit(Op::CallBuiltin(host::GSLICE_TO_ARRAY, 2), line);
+                    self.emit_panic_check(line);
+                }
+                return Ok(());
+            }
+            // `(func(int) int)(f)` / `(chan int)(c)` / `(interface{ M() })(v)`:
+            // a conversion to a written func, channel or interface type only
+            // changes the static type.
+            if args.len() == 1 && is_written_ref_type(name) {
+                self.expr(&args[0])?;
+                if name.starts_with("interface{") {
+                    self.emit_iface_box(&args[0], line);
+                }
+                return Ok(());
             }
             // `[]T(nil)` / `map[K]V(nil)` — the typed nil of that slice or map
             // type, which is also how the parser spells a slice or map
@@ -9914,6 +9971,15 @@ fn type_to_tag(ty: &str) -> String {
     } else {
         ty.to_string()
     }
+}
+
+/// Whether `name` is a written func, channel or interface type, which reaches
+/// the compiler as a callee only through a parenthesized conversion — no
+/// function can be named so.
+fn is_written_ref_type(name: &str) -> bool {
+    ["func(", "chan ", "chan<- ", "<-chan ", "interface{"]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 /// Whether `name` is a builtin type usable as a conversion `T(x)`.

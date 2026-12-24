@@ -71,6 +71,7 @@ impl Parser {
             int_consts: HashMap::new(),
             untyped_consts: Vec::new(),
             type_param_cores: HashMap::new(),
+            type_params: Vec::new(),
             pkg_names: HashSet::new(),
             imported: Vec::new(),
             check_returns: false,
@@ -134,6 +135,8 @@ struct Parser {
     /// the parameter (`S{}`, as `slices.Clone` writes one) is a literal of its
     /// core type.
     type_param_cores: HashMap<String, String>,
+    /// Every type parameter in scope in the function being parsed.
+    type_params: Vec<String>,
     /// The names the file's imports bind (`strings`, or an alias), which is
     /// what tells `pkg.Func[T](…)` 's type arguments apart from an index of a
     /// field `r.handlers["up"](…)`.
@@ -663,6 +666,11 @@ impl Parser {
         Ok(Program {
             package,
             imports,
+            import_names: self
+                .imported
+                .iter()
+                .map(|(name, path, _)| (name.clone(), path.clone()))
+                .collect(),
             types,
             interfaces,
             main,
@@ -1042,7 +1050,16 @@ impl Parser {
         // where the type ends, so what follows must close the declaration.
         let qualified = matches!(self.peek_at(base + 1), Tok::Dot);
         let after = if qualified { base + 3 } else { base + 1 };
-        if !matches!(self.peek_at(after), Tok::Semi | Tok::RBrace | Tok::Str(_)) {
+        // `struct { node[T] }` — an embedded generic type keeps its name and
+        // drops its type arguments, as every reference to one does.
+        let instantiated = matches!(self.peek_at(after), Tok::LBracket);
+        let end = if instantiated {
+            self.after_bracket_group(self.pos + after)
+                .unwrap_or(&Tok::Eof)
+        } else {
+            self.peek_at(after)
+        };
+        if !matches!(end, Tok::Semi | Tok::RBrace | Tok::Str(_)) {
             return Ok(None);
         }
         if star {
@@ -1053,6 +1070,9 @@ impl Parser {
             self.expect(&Tok::Dot)?;
             ty.push('.');
             ty.push_str(&self.ident()?);
+        }
+        if instantiated {
+            self.skip_type_brackets()?;
         }
         // A field tag (`json:"…"`) is accepted and ignored.
         if matches!(self.peek(), Tok::Str(_)) {
@@ -1088,7 +1108,11 @@ impl Parser {
     /// current position (which must be `[`), or `None` if unbalanced. Used to
     /// tell a generic instantiation (`f[T](` / `T[U]{`) from an index (`xs[i]`).
     fn bracket_group_next(&self) -> Option<&Tok> {
-        let mut i = self.pos;
+        self.after_bracket_group(self.pos)
+    }
+
+    /// The token after the balanced `[ … ]` group opening at token `i`.
+    fn after_bracket_group(&self, mut i: usize) -> Option<&Tok> {
         let mut depth = 0;
         loop {
             match self.tokens.get(i).map(|t| &t.kind)? {
@@ -1167,7 +1191,6 @@ impl Parser {
     }
 
     fn import_path(&mut self) -> Result<String, String> {
-        // Slice 1 ignores import aliases; a leading alias ident is consumed.
         let alias = match self.peek() {
             Tok::Ident(a) => {
                 let a = a.clone();
@@ -1209,6 +1232,10 @@ impl Parser {
                 Tok::Ident(_) => match self.peek2() {
                     Tok::RParen => true,
                     Tok::Dot => matches!(self.peek_at(3), Tok::RParen),
+                    // `func (Ptr[T]) kind()`
+                    Tok::LBracket => {
+                        matches!(self.after_bracket_group(self.pos + 1), Some(Tok::RParen))
+                    }
                     _ => false,
                 },
                 _ => false,
@@ -1243,7 +1270,9 @@ impl Parser {
             own_params
         };
         let outer = std::mem::replace(&mut self.type_param_cores, cores);
+        self.type_params.clone_from(&type_params);
         let rest = self.func_rest();
+        self.type_params.clear();
         self.type_param_cores = outer;
         let (params, variadic, result_names, results, body) = rest?;
         if let (true, Some(b)) = (self.check_returns, &body) {
@@ -1407,7 +1436,7 @@ impl Parser {
                     });
                 }
             }
-            if !self.eat(&Tok::Comma) {
+            if !self.eat(&Tok::Comma) || matches!(self.peek(), Tok::RParen) {
                 break;
             }
         }
@@ -1467,6 +1496,10 @@ impl Parser {
                 // Skipping it is what keeps `(map[string]int, error)` an
                 // unnamed result list.
                 Tok::Ident(n) if n == "map" => {}
+                // `*Node[K, V]`, `list.List[T]`, `Pair[A, B]` as bare types: the
+                // brackets are type arguments when the type ends with them, and
+                // a name never follows `*` or `.`.
+                Tok::Ident(_) if depth == 1 && self.is_instantiated_type(i) => {}
                 Tok::Ident(_) if depth == 1 && self.type_starts_at(i + 1) => return true,
                 // `xs ...T` — a named variadic parameter.
                 Tok::Ident(_)
@@ -1483,6 +1516,20 @@ impl Parser {
             i += 1;
         }
         false
+    }
+
+    /// Whether the identifier at token `i` of a parenthesized list is a type
+    /// followed by its type arguments (`Pair[A, B]`) rather than a parameter
+    /// name followed by a slice or array type (`xs []int`, `a [3]int`).
+    fn is_instantiated_type(&self, i: usize) -> bool {
+        if !matches!(self.tokens.get(i + 1).map(|t| &t.kind), Some(Tok::LBracket)) {
+            return false;
+        }
+        i > 0 && matches!(self.tokens[i - 1].kind, Tok::Star | Tok::Dot)
+            || matches!(
+                self.after_bracket_group(i + 1),
+                Some(Tok::Comma | Tok::RParen)
+            )
     }
 
     /// True if the current token can begin a type in a parameter/result position.
@@ -1615,12 +1662,18 @@ impl Parser {
                 }
                 // Erase type arguments on a generic type reference: the base name
                 // of `Stack[int]` / `Pair[K, V]` is what go-rs types against.
-                if matches!(self.peek(), Tok::LBracket)
-                    && (self.generic_names.contains(&name) || name.contains('.'))
-                {
+                // Nothing else in a type can put a `[` after a name.
+                if matches!(self.peek(), Tok::LBracket) {
                     self.skip_type_brackets()?;
                 }
                 Ok(name)
+            }
+            // `[](chan int)`, `chan (<-chan T)` — parentheses only group.
+            Tok::LParen => {
+                self.advance();
+                let ty = self.type_name()?;
+                self.expect(&Tok::RParen)?;
+                Ok(ty)
             }
             other => Err(format!(
                 "go-rs: expected type, found `{other}` on line {}",
@@ -1984,20 +2037,39 @@ impl Parser {
             self.expect(&Tok::RParen)?;
             return Ok(Stmt::Block(decls));
         }
-        // Single const: `const NAME [type] = expr` (iota == 0).
-        let name = self.ident()?;
+        // A lone spec: `const NAME, … [type] = expr, …` (iota == 0).
+        let names = self.ident_list()?;
         let ty = if self.type_starts() && !matches!(self.peek(), Tok::Assign) {
             Some(self.type_name()?)
         } else {
             None
         };
         self.expect(&Tok::Assign)?;
-        let init = subst_iota(self.expr()?, 0);
-        Ok(Stmt::Var {
-            name,
-            ty,
-            init: Some(init),
-            line,
+        let mut inits = vec![self.expr()?];
+        while self.eat(&Tok::Comma) {
+            inits.push(self.expr()?);
+        }
+        if names.len() != inits.len() {
+            return Err(format!(
+                "go-rs: {} const names but {} values on line {line}",
+                names.len(),
+                inits.len()
+            ));
+        }
+        let mut decls: Vec<Stmt> = names
+            .into_iter()
+            .zip(inits)
+            .map(|(name, init)| Stmt::Var {
+                name,
+                ty: ty.clone(),
+                init: Some(subst_iota(init, 0)),
+                line,
+            })
+            .collect();
+        Ok(if decls.len() == 1 {
+            decls.remove(0)
+        } else {
+            Stmt::Block(decls)
         })
     }
 
@@ -2747,7 +2819,7 @@ impl Parser {
                             && matches!(&e, Expr::Ident(_))
                         {
                             let Expr::Ident(pkg) = &e else { unreachable!() };
-                            e = self.struct_literal(format!("{pkg}.{field}"))?;
+                            e = self.named_literal(format!("{pkg}.{field}"))?;
                         } else {
                             e = Expr::Selector {
                                 recv: Box::new(e),
@@ -2874,35 +2946,24 @@ impl Parser {
                     // and address-of the scalar zero value otherwise.
                     "new" if matches!(self.peek(), Tok::LParen) => self.new_expr(),
                     // `T{ … }` struct composite literal (T declared as a struct).
-                    _ if matches!(self.peek(), Tok::LBrace) && self.struct_names.contains(&s) => {
-                        self.struct_literal(s)
+                    // In a control header the `{` opens the body instead.
+                    _ if !matches!(self.peek(), Tok::LBrace) || self.no_composite => {
+                        Ok(Expr::Ident(s))
                     }
+                    _ if self.struct_names.contains(&s) => self.struct_literal(s),
                     // `T{ … }` where `T` is a defined type over a slice, array
                     // or map: the literal is the base's, and the defined name is
                     // kept as the conversion `T(<base literal>)` — which is what
                     // the type already means, and needs no new node.
                     // `S{ … }` where `S` is a type parameter with a composite
                     // core type (`S ~[]E`): erased, it is a literal of the core.
-                    _ if matches!(self.peek(), Tok::LBrace)
-                        && self.type_param_cores.contains_key(&s) =>
-                    {
+                    _ if self.type_param_cores.contains_key(&s) => {
                         let core = self.type_param_cores[&s].clone();
                         self.elided_literal(&core)
                     }
-                    _ if matches!(self.peek(), Tok::LBrace)
-                        && self.defined_composite_base(&s).is_some() =>
-                    {
-                        let line = self.line();
-                        let base = self.defined_composite_base(&s).unwrap_or_default();
-                        let lit = self.elided_literal(&base)?;
-                        Ok(Expr::Call {
-                            func: Box::new(Expr::Ident(s)),
-                            args: vec![lit],
-                            spread: false,
-                            line,
-                        })
-                    }
-                    _ => Ok(Expr::Ident(s)),
+                    // Any other name before a `{` outside a control header is
+                    // still a literal's type, one this file does not declare.
+                    _ => self.named_literal(s),
                 }
             }
             Tok::LParen => {
@@ -2912,6 +2973,18 @@ impl Parser {
                 // It is kept as the conversion call `*T(x)`, the way `[]T(x)`
                 // is, because the pointer's type is what `%T`, dispatch and an
                 // interface box read.
+                if let Some(ty) = self.paren_type() {
+                    self.advance(); // `(`
+                    let inner = self.expr()?;
+                    self.eat(&Tok::Comma);
+                    self.expect(&Tok::RParen)?;
+                    return Ok(Expr::Call {
+                        func: Box::new(Expr::Ident(ty)),
+                        args: vec![inner],
+                        spread: false,
+                        line,
+                    });
+                }
                 if matches!(self.peek(), Tok::Star) {
                     let save = self.pos;
                     let line = self.line();
@@ -2959,7 +3032,10 @@ impl Parser {
                 self.expect(&Tok::RParen)?;
                 let (result_names, results): (Vec<String>, Vec<String>) =
                     self.results()?.into_iter().unzip();
+                // The body is its own statement context, even inside a header.
+                let saved = std::mem::replace(&mut self.no_composite, false);
                 let body = self.block()?;
+                self.no_composite = saved;
                 if self.check_returns {
                     crate::returns::check(&results, &result_names, &body)
                         .map_err(|e| format!("go-rs: {e} in function literal (line {line})"))?;
@@ -2975,6 +3051,44 @@ impl Parser {
             other => Err(format!(
                 "go-rs: unexpected token `{other}` in expression on line {line}"
             )),
+        }
+    }
+
+    /// The type of a conversion `(T)(x)` whose opening `(` is consumed, when
+    /// what stands inside the parentheses can only be a type: a pointer to a
+    /// composite, generic or imported type (`(*[4]byte)(b)`, `(*Node[K])(p)`),
+    /// a slice, map, channel, function or interface type. Leaves the cursor on
+    /// the operand's `(`; consumes nothing when it is not one.
+    fn paren_type(&mut self) -> Option<String> {
+        let mut at = 0;
+        while matches!(self.peek_at(at), Tok::Star) {
+            at += 1;
+        }
+        let only_a_type = match self.peek_at(at) {
+            Tok::LBracket | Tok::Chan | Tok::Func | Tok::Interface | Tok::Struct => true,
+            Tok::Arrow => matches!(self.peek_at(at + 1), Tok::Chan),
+            Tok::Ident(n) if n == "map" => matches!(self.peek_at(at + 1), Tok::LBracket),
+            Tok::Ident(n) if at > 0 => {
+                self.generic_names.contains(n) && matches!(self.peek_at(at + 1), Tok::LBracket)
+                    || self.pkg_names.contains(n)
+                        && matches!(self.peek_at(at + 1), Tok::Dot)
+                        && matches!(self.peek_at(at + 3), Tok::RParen)
+            }
+            _ => false,
+        };
+        if !only_a_type {
+            return None;
+        }
+        let save = self.pos;
+        match self.type_name() {
+            Ok(ty) if matches!(self.peek(), Tok::RParen) && matches!(self.peek2(), Tok::LParen) => {
+                self.advance();
+                Some(ty)
+            }
+            _ => {
+                self.pos = save;
+                None
+            }
         }
     }
 
@@ -3099,12 +3213,27 @@ impl Parser {
     /// or a map — so `Name{…}` can be parsed as that base's literal. `None` for
     /// an undeclared name or one whose base takes no composite literal (`int`,
     /// `func(…)`, `chan T`, a pointer).
+    ///
+    /// An imported `pkg.Name` is looked up in the package's own declarations.
     fn defined_composite_base(&self, name: &str) -> Option<String> {
-        let base = self.defined.get(name)?;
+        let base = match name.split_once('.') {
+            Some((alias, ty)) => {
+                let (_, path, _) = self.imported.iter().find(|(n, _, _)| n == alias)?;
+                crate::pkg::defined_base(path, alias, ty)?
+            }
+            // `type A B` over a composite `B` is one too.
+            None => {
+                let mut base = self.defined.get(name)?;
+                while let Some(next) = self.defined.get(base).filter(|n| *n != base) {
+                    base = next;
+                }
+                base.clone()
+            }
+        };
         let composite = base.starts_with("[]")
             || base.starts_with("map[")
-            || (array_elem_ty(base).is_some() && array_len_of(base).is_some());
-        composite.then(|| base.clone())
+            || (array_elem_ty(&base).is_some() && array_len_of(&base).is_some());
+        composite.then_some(base)
     }
 
     /// A `{ … }` standing in for a literal of the known element type `ty`.
@@ -3149,9 +3278,26 @@ impl Parser {
                 pairs,
             });
         }
-        // Anything else names a struct — a declared one, an inline `struct{…}`,
-        // or a qualified `pkg.T` the parser can't see the definition of.
-        self.struct_literal(ty.to_string())
+        // Anything else names a type: a struct — declared, or an inline
+        // `struct{…}` — or a defined slice, array or map.
+        self.named_literal(ty.to_string())
+    }
+
+    /// `Name{ … }` of a declared or imported type, the name already consumed:
+    /// a struct's literal, or — for a type defined over a slice, array or map
+    /// (`url.Values{"k": {"v"}}`) — the base's literal converted to `Name`.
+    fn named_literal(&mut self, name: String) -> Result<Expr, String> {
+        let Some(base) = self.defined_composite_base(&name) else {
+            return self.struct_literal(name);
+        };
+        let line = self.line();
+        let lit = self.elided_literal(&base)?;
+        Ok(Expr::Call {
+            func: Box::new(Expr::Ident(name)),
+            args: vec![lit],
+            spread: false,
+            line,
+        })
     }
 
     /// The `{ … }` element list of a slice or array literal of element type
@@ -3263,7 +3409,24 @@ impl Parser {
     /// scalar `T` lowers to the address of its zero value.
     fn new_expr(&mut self) -> Result<Expr, String> {
         self.expect(&Tok::LParen)?;
-        let ty = self.type_name()?;
+        let start = self.pos;
+        let ty = match self.type_name() {
+            Ok(ty) if matches!(self.peek(), Tok::RParen) && self.may_name_type(&ty) => ty,
+            // `new(expr)` (Go 1.26) — a pointer to a variable holding `expr`.
+            _ => {
+                self.pos = start;
+                let saved = std::mem::replace(&mut self.no_composite, false);
+                let init = self.expr()?;
+                self.no_composite = saved;
+                self.expect(&Tok::RParen)?;
+                return Ok(Expr::Call {
+                    func: Box::new(Expr::Ident("$new".to_string())),
+                    args: vec![init],
+                    spread: false,
+                    line: self.line(),
+                });
+            }
+        };
         self.expect(&Tok::RParen)?;
         // A qualified `pkg.T` is a type this file cannot see; the compiler,
         // which has every linked package's types, zeroes it as a struct or as
@@ -3290,6 +3453,29 @@ impl Parser {
             op: crate::ast::UnOp::Addr,
             rhs: Box::new(inner),
         })
+    }
+
+    /// Whether the type text `ty` can be a type: any composite spelling, a
+    /// predeclared, declared, qualified or type-parameter name. A plain name
+    /// that is none of them is a variable or constant (`new(x)`).
+    fn may_name_type(&self, ty: &str) -> bool {
+        !ty.chars().all(|c| c.is_alphanumeric() || c == '_')
+            || INT_TYPE_NAMES.contains(&ty)
+            || matches!(
+                ty,
+                "float32"
+                    | "float64"
+                    | "complex64"
+                    | "complex128"
+                    | "string"
+                    | "bool"
+                    | "error"
+                    | "any"
+            )
+            || self.struct_names.contains(ty)
+            || self.iface_names.contains(ty)
+            || self.defined.contains_key(ty)
+            || self.type_params.iter().any(|t| t == ty)
     }
 
     /// `make([]T, len[, cap])` (slice) or `make(map[K]V)` (map). The first
