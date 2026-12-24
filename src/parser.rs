@@ -3491,8 +3491,42 @@ impl Parser {
                 spread: false,
                 line: 0,
             }
-        } else {
+        } else if matches!(
+            ty.as_str(),
+            "float32" | "float64" | "string" | "bool" | "int" | "int64"
+        ) {
             zero_expr(&ty)
+        } else {
+            // Any other type needs the variable `new` declares spelled out:
+            // `func() *T { var x T; return &x }()`.
+            let var = "$new".to_string();
+            let line = self.line();
+            return Ok(Expr::Call {
+                func: Box::new(Expr::FuncLit {
+                    params: Vec::new(),
+                    results: vec![format!("*{ty}")],
+                    result_names: Vec::new(),
+                    body: vec![
+                        Stmt::Var {
+                            name: var.clone(),
+                            ty: Some(ty),
+                            init: None,
+                            line,
+                        },
+                        Stmt::Return(
+                            vec![Expr::Unary {
+                                op: crate::ast::UnOp::Addr,
+                                rhs: Box::new(Expr::Ident(var)),
+                            }],
+                            line,
+                        ),
+                    ],
+                    variadic: false,
+                }),
+                args: Vec::new(),
+                spread: false,
+                line,
+            });
         };
         Ok(Expr::Unary {
             op: crate::ast::UnOp::Addr,

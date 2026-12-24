@@ -119,6 +119,22 @@ pub const FILE_INTRINSICS: &[(&str, u16, u8)] = &[
     ("os.fdSize", GFD_SIZE, 1),
     ("os.unlinkPath", GUNLINK_PATH, 1),
     ("os.rmdirPath", GRMDIR_PATH, 1),
+    ("os.statPath", GSTAT_PATH, 3),
+    ("os.statFd", GSTAT_FD, 2),
+    ("os.seekFd", GSEEK_FD, 3),
+    ("os.dirEntries", GDIR_ENTRIES, 1),
+    ("os.mkdirPath", GMKDIR_PATH, 2),
+    ("os.renamePath", GRENAME_PATH, 2),
+    ("os.symlinkPath", GSYMLINK_PATH, 2),
+    ("os.chmodPath", GCHMOD_PATH, 2),
+    ("os.chdirPath", GCHDIR_PATH, 1),
+    ("os.linkTarget", GLINK_TARGET, 1),
+    ("os.workDir", GWORK_DIR, 0),
+    ("os.envValue", GENV_VALUE, 1),
+    ("os.envSet", GENV_SET, 3),
+    ("os.runtimeRand", GRUNTIME_RAND, 0),
+    ("math/rand.runtimeRand", GRUNTIME_RAND, 0),
+    ("math/rand/v2.runtimeRand", GRUNTIME_RAND, 0),
     ("syscall.strerror", GSTRERROR, 1),
     ("syscall.sysConst", GSYS_CONST, 1),
     ("fmt.ptrElemKind", GPTR_ELEM_KIND, 1),
@@ -448,6 +464,39 @@ pub const GRECV_TARG: u16 = 1031;
 /// verbs that call `String()` / `Error()` and `operand` under the rest: for an
 /// operand whose verb is not known where the call is compiled.
 pub const GSHOWN: u16 = 1032;
+/// `os.statPath(name, follow, st)` — `stat(2)`, or `lstat(2)` when `follow` is
+/// 0, into the six integers of `st`: size, mode, mtime seconds and nanoseconds,
+/// device, inode. 0, or the errno.
+pub const GSTAT_PATH: u16 = 1033;
+/// `os.statFd(fd, st)` — `fstat(2)`, filling `st` as [`GSTAT_PATH`] does.
+pub const GSTAT_FD: u16 = 1034;
+/// `os.seekFd(fd, offset, whence)` — `lseek(2)`: the offset, or the negated errno.
+pub const GSEEK_FD: u16 = 1035;
+/// `os.dirEntries(fd)` — every entry of an open directory, `.` and `..` left
+/// out, each its `d_type` as the character `'0' + d_type`, its name and a NUL;
+/// or `!` and the errno.
+pub const GDIR_ENTRIES: u16 = 1036;
+/// `os.mkdirPath(name, perm)` — `mkdir(2)`: 0, or the errno.
+pub const GMKDIR_PATH: u16 = 1037;
+/// `os.renamePath(old, new)` — `rename(2)`: 0, or the errno.
+pub const GRENAME_PATH: u16 = 1038;
+/// `os.symlinkPath(old, new)` — `symlink(2)`: 0, or the errno.
+pub const GSYMLINK_PATH: u16 = 1039;
+/// `os.chmodPath(name, mode)` — `chmod(2)`: 0, or the errno.
+pub const GCHMOD_PATH: u16 = 1040;
+/// `os.chdirPath(name)` — `chdir(2)`: 0, or the errno.
+pub const GCHDIR_PATH: u16 = 1041;
+/// `os.linkTarget(name)` — `readlink(2)`: `=` and the target, or `!` and the errno.
+pub const GLINK_TARGET: u16 = 1042;
+/// `os.workDir()` — `getcwd(3)`: `=` and the path, or `!` and the errno.
+pub const GWORK_DIR: u16 = 1043;
+/// `os.envValue(key)` — `=` and the variable's value, or `""` when it is unset.
+pub const GENV_VALUE: u16 = 1044;
+/// `os.envSet(key, value, set)` — set the variable, or unset it when `set` is
+/// 0: 0, or `EINVAL` for a name no variable can have.
+pub const GENV_SET: u16 = 1045;
+/// `runtimeRand()` — 64 random bits, Go's `runtime.rand`.
+pub const GRUNTIME_RAND: u16 = 1046;
 
 /// `[rendered, operand]` → `rendered`, marked as text of a non-string-kind
 /// operand when `operand` is not itself of string kind. `fmt.Print`/`Sprint`
@@ -581,6 +630,20 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(GFD_SIZE, b_fd_size);
     vm.register_builtin(GUNLINK_PATH, b_unlink_path);
     vm.register_builtin(GRMDIR_PATH, b_rmdir_path);
+    vm.register_builtin(GSTAT_PATH, b_stat_path);
+    vm.register_builtin(GSTAT_FD, b_stat_fd);
+    vm.register_builtin(GSEEK_FD, b_seek_fd);
+    vm.register_builtin(GDIR_ENTRIES, b_dir_entries);
+    vm.register_builtin(GMKDIR_PATH, b_mkdir_path);
+    vm.register_builtin(GRENAME_PATH, b_rename_path);
+    vm.register_builtin(GSYMLINK_PATH, b_symlink_path);
+    vm.register_builtin(GCHMOD_PATH, b_chmod_path);
+    vm.register_builtin(GCHDIR_PATH, b_chdir_path);
+    vm.register_builtin(GLINK_TARGET, b_link_target);
+    vm.register_builtin(GWORK_DIR, b_work_dir);
+    vm.register_builtin(GENV_VALUE, b_env_value);
+    vm.register_builtin(GENV_SET, b_env_set);
+    vm.register_builtin(GRUNTIME_RAND, b_runtime_rand);
     vm.register_builtin(GSTRERROR, b_strerror);
     vm.register_builtin(GSYS_CONST, b_sys_const);
     vm.register_builtin(GPTR_ELEM_KIND, b_ptr_elem_kind);
@@ -3632,16 +3695,43 @@ fn b_ptr_mark(vm: &mut VM, argc: u8) -> Value {
 fn follow(id: u32) -> u32 {
     let mut cur = id;
     for _ in 0..16 {
-        let next = HEAP.with(|h| match h.borrow().get(cur as usize) {
-            Some(HostObj::Ptr { target }) => Some(*target),
-            _ => None,
-        });
-        match next {
+        match pointee_id(cur) {
             Some(t) => cur = t,
             None => break,
         }
     }
     cur
+}
+
+/// The object a pointer object addresses: a [`HostObj::Ptr`]'s target, or the
+/// slice or map held by the variable, field or element a `*[]T` / `*map[K]V`
+/// refers to. `None` for any other handle, a pointer to a scalar or a `**T`
+/// included.
+fn pointee_id(id: u32) -> Option<u32> {
+    let target = HEAP.with(|h| match h.borrow().get(id as usize) {
+        Some(HostObj::Ptr { target }) => Some(Ok(*target)),
+        Some(HostObj::Cell(_) | HostObj::FieldRef { .. } | HostObj::ElemRef { .. }) => {
+            Some(Err(()))
+        }
+        _ => None,
+    })?;
+    if let Ok(target) = target {
+        return Some(target);
+    }
+    let Some(Value::Obj(held)) = scalar_ref_get(id) else {
+        return None;
+    };
+    HEAP.with(|h| {
+        matches!(
+            h.borrow().get(held as usize),
+            Some(HostObj::Slice { .. } | HostObj::SliceView { .. } | HostObj::Map(_))
+                | Some(HostObj::Nil {
+                    kind: NilKind::Slice | NilKind::Map,
+                    ..
+                })
+        )
+        .then_some(held)
+    })
 }
 
 /// The identity Go's `==` compares two pointers by: a [`HostObj::Ptr`]'s target
@@ -4096,6 +4186,247 @@ fn b_rmdir_path(vm: &mut VM, argc: u8) -> Value {
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
     let rc = unsafe { libc::rmdir(path.as_ptr()) };
     Value::Int(if rc < 0 { last_errno() } else { 0 })
+}
+
+/// Fill the integer slice `dst` with the six fields [`GSTAT_PATH`] lists.
+fn store_stat(dst: Option<&Value>, st: &libc::stat) {
+    let Some(Value::Obj(dst)) = dst else { return };
+    let fields = [
+        st.st_size,
+        st.st_mode as i64,
+        st.st_mtime,
+        st.st_mtime_nsec,
+        st.st_dev as i64,
+        st.st_ino as i64,
+    ];
+    for (i, f) in fields.into_iter().enumerate() {
+        slice_set(*dst, i, Value::Int(f));
+    }
+}
+
+/// [`GSTAT_PATH`].
+fn b_stat_path(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let Some(path) = path_arg(args.first()) else {
+        return Value::Int(libc::EINVAL as i64);
+    };
+    let follow = args.get(1).is_some_and(|v| v.to_int() != 0);
+    // SAFETY: `st` is a plain-data out-parameter the call fills, and `path` is
+    // a NUL-terminated string that outlives it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = match follow {
+        true => unsafe { libc::stat(path.as_ptr(), &mut st) },
+        false => unsafe { libc::lstat(path.as_ptr(), &mut st) },
+    };
+    if rc < 0 {
+        return Value::Int(last_errno());
+    }
+    store_stat(args.get(2), &st);
+    Value::Int(0)
+}
+
+/// [`GSTAT_FD`].
+fn b_stat_fd(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let fd = args.first().map(|v| v.to_int()).unwrap_or(-1) as i32;
+    // SAFETY: `st` is a plain-data out-parameter `fstat` fills.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Value::Int(last_errno());
+    }
+    store_stat(args.get(1), &st);
+    Value::Int(0)
+}
+
+/// [`GSEEK_FD`].
+fn b_seek_fd(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let arg = |i: usize| args.get(i).map(|v| v.to_int()).unwrap_or(0);
+    // SAFETY: moving a descriptor's offset has no memory effects.
+    let at = unsafe { libc::lseek(arg(0) as i32, arg(1) as libc::off_t, arg(2) as i32) };
+    Value::Int(if at < 0 { -last_errno() } else { at as i64 })
+}
+
+/// [`GDIR_ENTRIES`]. The stream is opened on a duplicate, so closing it leaves
+/// the program's descriptor open.
+fn b_dir_entries(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let fd = args.first().map(|v| v.to_int()).unwrap_or(-1) as i32;
+    let fail = || Value::str(format!("!{}", last_errno()));
+    // SAFETY: `dup` takes a descriptor number only.
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return fail();
+    }
+    // SAFETY: `dup` is an open descriptor this function owns.
+    let dir = unsafe { libc::fdopendir(dup) };
+    if dir.is_null() {
+        let err = fail();
+        // SAFETY: as above; `fdopendir` failed, so it is still ours to close.
+        unsafe { libc::close(dup) };
+        return err;
+    }
+    let mut out = String::new();
+    loop {
+        // SAFETY: `dir` is open, and the entry is read before the next call.
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: a non-null entry holds a NUL-terminated name.
+        let (kind, name) = unsafe {
+            (
+                (*entry).d_type,
+                std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()),
+            )
+        };
+        let name = name.to_string_lossy();
+        if name != "." && name != ".." {
+            out.push((b'0' + kind) as char);
+            out.push_str(&name);
+            out.push('\0');
+        }
+    }
+    // SAFETY: `dir` is open and not used again; this closes `dup` too.
+    unsafe { libc::closedir(dir) };
+    Value::str(out)
+}
+
+/// [`GMKDIR_PATH`].
+fn b_mkdir_path(vm: &mut VM, argc: u8) -> Value {
+    path_mode_call(vm, argc, |path, mode| {
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { libc::mkdir(path.as_ptr(), mode) }
+    })
+}
+
+/// [`GCHMOD_PATH`].
+fn b_chmod_path(vm: &mut VM, argc: u8) -> Value {
+    path_mode_call(vm, argc, |path, mode| {
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { libc::chmod(path.as_ptr(), mode) }
+    })
+}
+
+/// [`GCHDIR_PATH`].
+fn b_chdir_path(vm: &mut VM, argc: u8) -> Value {
+    path_mode_call(vm, argc, |path, _| {
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { libc::chdir(path.as_ptr()) }
+    })
+}
+
+/// `call(name, mode)` over an intrinsic's operands: 0, or the errno.
+fn path_mode_call(
+    vm: &mut VM,
+    argc: u8,
+    call: impl Fn(&std::ffi::CStr, libc::mode_t) -> i32,
+) -> Value {
+    let args = pop_args(vm, argc);
+    let Some(path) = path_arg(args.first()) else {
+        return Value::Int(libc::EINVAL as i64);
+    };
+    let mode = args.get(1).map(|v| v.to_int()).unwrap_or(0) as libc::mode_t;
+    Value::Int(if call(&path, mode) < 0 {
+        last_errno()
+    } else {
+        0
+    })
+}
+
+/// [`GRENAME_PATH`].
+fn b_rename_path(vm: &mut VM, argc: u8) -> Value {
+    two_path_call(vm, argc, |old, new| {
+        // SAFETY: both are NUL-terminated strings that outlive the call.
+        unsafe { libc::rename(old.as_ptr(), new.as_ptr()) }
+    })
+}
+
+/// [`GSYMLINK_PATH`].
+fn b_symlink_path(vm: &mut VM, argc: u8) -> Value {
+    two_path_call(vm, argc, |old, new| {
+        // SAFETY: both are NUL-terminated strings that outlive the call.
+        unsafe { libc::symlink(old.as_ptr(), new.as_ptr()) }
+    })
+}
+
+/// `call(old, new)` over an intrinsic's operands: 0, or the errno.
+fn two_path_call(
+    vm: &mut VM,
+    argc: u8,
+    call: impl Fn(&std::ffi::CStr, &std::ffi::CStr) -> i32,
+) -> Value {
+    let args = pop_args(vm, argc);
+    let (Some(old), Some(new)) = (path_arg(args.first()), path_arg(args.get(1))) else {
+        return Value::Int(libc::EINVAL as i64);
+    };
+    Value::Int(if call(&old, &new) < 0 {
+        last_errno()
+    } else {
+        0
+    })
+}
+
+/// `=` and a path, or `!` and the errno of the failed call.
+fn path_answer(r: std::io::Result<std::path::PathBuf>) -> Value {
+    Value::str(match r {
+        Ok(p) => format!("={}", p.to_string_lossy()),
+        Err(e) => format!("!{}", e.raw_os_error().unwrap_or(libc::EINVAL)),
+    })
+}
+
+/// [`GLINK_TARGET`].
+fn b_link_target(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    path_answer(std::fs::read_link(
+        args.first().map(go_str).unwrap_or_default(),
+    ))
+}
+
+/// [`GWORK_DIR`].
+fn b_work_dir(vm: &mut VM, argc: u8) -> Value {
+    pop_args(vm, argc);
+    path_answer(std::env::current_dir())
+}
+
+/// [`GENV_VALUE`].
+fn b_env_value(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let key = args.first().map(go_str).unwrap_or_default();
+    Value::str(match env_name_ok(&key).then(|| std::env::var_os(&key)) {
+        Some(Some(v)) => format!("={}", v.to_string_lossy()),
+        _ => String::new(),
+    })
+}
+
+/// Whether `key` can name an environment variable; `std::env` panics on one
+/// that cannot.
+fn env_name_ok(key: &str) -> bool {
+    !key.is_empty() && !key.contains(['=', '\0'])
+}
+
+/// [`GENV_SET`].
+fn b_env_set(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let key = args.first().map(go_str).unwrap_or_default();
+    let value = args.get(1).map(go_str).unwrap_or_default();
+    if !env_name_ok(&key) || value.contains('\0') {
+        return Value::Int(libc::EINVAL as i64);
+    }
+    match args.get(2).is_some_and(|v| v.to_int() != 0) {
+        true => std::env::set_var(key, value),
+        false => std::env::remove_var(key),
+    }
+    Value::Int(0)
+}
+
+/// [`GRUNTIME_RAND`]: each `RandomState` hashes with keys of its own, seeded
+/// from the operating system.
+fn b_runtime_rand(vm: &mut VM, argc: u8) -> Value {
+    use std::hash::{BuildHasher, Hasher};
+    pop_args(vm, argc);
+    let state = std::collections::hash_map::RandomState::new();
+    Value::Int(state.build_hasher().finish() as i64)
 }
 
 /// `syscall.strerror(n)` — the C library's message for errno `n` with its
@@ -5168,10 +5499,7 @@ fn b_named_box(vm: &mut VM, argc: u8) -> Value {
     // `&g` of a defined composite is a pointer to the named value, so the name
     // goes behind the pointer: `%T` is `*main.Grid` and `%v` is `&[1 2]`.
     let target = match &inner {
-        Value::Obj(id) => HEAP.with(|h| match h.borrow().get(*id as usize) {
-            Some(HostObj::Ptr { .. }) => Some(Value::Obj(follow(*id))),
-            _ => None,
-        }),
+        Value::Obj(id) => pointee_id(*id).map(|t| Value::Obj(follow(t))),
         _ => None,
     };
     if let Some(target) = target {
@@ -5687,9 +6015,7 @@ fn b_elem_tag(vm: &mut VM, argc: u8) -> Value {
     // A `*[]T` / `*map[K]V` operand is tagged through its pointee, and the copy
     // is pointed at again so `fmt` still writes the `&`.
     if let Value::Obj(id) = &v {
-        let is_ptr =
-            HEAP.with(|h| matches!(h.borrow().get(*id as usize), Some(HostObj::Ptr { .. })));
-        if is_ptr {
+        if pointee_id(*id).is_some() {
             let tagged = tag_elem_ty(&Value::Obj(follow(*id)), &ty);
             return match tagged {
                 Value::Obj(t) => Value::Obj(heap_alloc(HostObj::Ptr { target: t })),

@@ -286,6 +286,29 @@ func (x *Bool) CompareAndSwap(old, new bool) (swapped bool) {
 	return false
 }
 
+// A Pointer is an atomic pointer of type *T. The zero value is a nil *T.
+type Pointer[T any] struct {
+	v *T
+}
+
+func (x *Pointer[T]) Load() *T { return x.v }
+
+func (x *Pointer[T]) Store(val *T) { x.v = val }
+
+func (x *Pointer[T]) Swap(new *T) (old *T) {
+	old = x.v
+	x.v = new
+	return old
+}
+
+func (x *Pointer[T]) CompareAndSwap(old, new *T) (swapped bool) {
+	if x.v == old {
+		x.v = new
+		return true
+	}
+	return false
+}
+
 // A Value provides an atomic load and store of a consistently typed value.
 type Value struct {
 	v any

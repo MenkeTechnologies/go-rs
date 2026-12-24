@@ -520,20 +520,22 @@ What is still missing from that corner:
   go-rs has no complex types, so the `*complex64` / `*complex128` cases are
   not there; such an operand fails with `can't scan type: *<nil>` where Go
   stores the value.
-- **`os.File` has no metadata or positioning.** `Open` / `Create` /
-  `OpenFile` / `ReadFile` / `WriteFile` / `Remove` and `File.Read` / `Write` /
-  `WriteString` / `Close` / `Name` / `Fd` are Go's own bodies over `read(2)` /
-  `write(2)` intrinsics (`goroot/os_file.go`), but `Stat` / `Lstat` /
-  `FileInfo`, `Seek` / `ReadAt` / `WriteAt`, `Mkdir` / `MkdirAll` /
-  `RemoveAll` / `Rename`, `ReadDir`, `Getwd` / `Chdir`, `TempDir` /
-  `CreateTemp` / `MkdirTemp` and `Chmod` are not there: a call is a compile
-  error. `ReadFile` sizes its first buffer with an `fstat(2)` intrinsic in
-  place of `f.Stat()`, so `cap` of its result matches Go's.
-- **`os.PathError` and `os.FileMode` are resolved by the linker.** Type
-  aliases are resolved per file (`parser::resolve_type_aliases`), so the two
+- **`os` is not whole.** Files, metadata and directories are Go's own bodies
+  over syscall intrinsics (`goroot/os_file.go`, and `goroot/os_dir.go`, which is
+  linked only when used), but `File.ReadAt` / `WriteAt` / `Truncate` / `Sync`,
+  `Chtimes`, `Chown`, `Link`, `Environ`, `DirFS`, `Root` and processes are not
+  there: a call is a compile error. `FileInfo.Sys` is nil.
+- **`log` has no caller.** go-rs keeps no caller frames, so `Lshortfile` and
+  `Llongfile` print `???:0`.
+- **`encoding/binary` is byte orders and varints.** `Read`, `Write` and `Size`
+  walk a value with `reflect`, which go-rs does not have; `encoding/json` and
+  `text/template` are missing for the same reason. `flag.TextVar` and the
+  generic method `(*Rand).N` of `math/rand/v2` are left out too.
+- **`os.PathError`, `FileMode`, `FileInfo` and `DirEntry` are resolved by the linker.** Type
+  aliases are resolved per file (`parser::resolve_type_aliases`), so the
   names `os` declares as aliases of the `io/fs` types cannot reach a
-  program's file that way; the linker rewrites `os.PathError` /
-  `os.FileMode` to `fs.PathError` / `fs.FileMode` wherever a program writes
+  program's file that way; the linker rewrites `os.PathError`
+  to `fs.PathError`, and so on, wherever a program writes
   them (`pkg::OS_TYPE_ALIASES`). A generic alias (`type A[T any] = []T`, Go
   1.24) is a parse error.
 - **`os.O_*` are variables.** Go declares `O_CREATE` and the other flags as
@@ -614,35 +616,6 @@ to `0` at compile time. go-rs evaluates the negation at run time on an IEEE
 -z` prints `-0` in each). Closing it needs the same constant-evaluation pass the
 overflow diagnosis above wants.
 
-## Rebinding through a pointer to a slice that escapes the function
-
-```go
-type W struct{ out *[]int }
-var s []int
-w := W{&s}
-*w.out = append(*w.out, 1)   // go: s == [1]   go-rs: s == []
-```
-
-`*p = v` through a pointer to a slice or map retargets the pointer object
-(`b_deref_set`) instead of overwriting the slice in place, so a `t := s` taken
-earlier keeps its old header as Go's does. The variable `p` addresses is then
-reloaded through `p` where the compiler can see which variable that is: after a
-call handed `&s` (or `&b.f`, `&xs[i]`) as an argument — the accumulator idiom
-`func add(out *[]int, v int) { *out = append(*out, v) }` — and after a `*p = v`,
-a call handed `p` or a pointer method called on `p` (`p.Push(v)` for a
-`type Stack []int`) when `p := &s` is a local of the same function
-(`parity-scripts/pointer_to_slice_rebind.go`). A pointer that leaves those
-sight lines — stored in a struct field or a map, captured by a closure, handed
-to a `go` / `defer` call — still writes only the pointer, and `s` keeps its old
-value. So does a second pointer to the same variable: `p1, p2 := &s, &s` and
-`*p1 = …` leaves `*p2` on the old slice. Closing these needs `&s` to address
-the variable's storage rather than the slice object — the same change the
-package-variable `&x` entry above wants. `container/heap` is not affected: a
-`*IntHeap` enters `heap.Interface` as a `*T` box around the pointer itself, so
-`Push` / `Pop` retarget the same pointer the program holds
-(`parity-scripts/defined_slice_pointer_iface.go`); only a `pq` *variable*
-whose `&pq` was boxed reads the old header until a call hands `&pq` again.
-
 ## A string cannot hold invalid UTF-8
 
 ```go
@@ -667,11 +640,8 @@ it is not a change go-rs can make alone.
 Go's own `math/bits` meets it in `Reverse8` and `Reverse16`, which index a
 string constant of bytes (`rev8tab`) — `bits.Reverse8(1)` is `194` (the first
 byte of U+0080's encoding) where Go answers `128`.
-So do `encoding/hex` and `encoding/base64`, whose decode tables are string
-constants of `\xff` bytes (`reverseHexTable`, `decodeMapInitialize`):
-`hex.DecodeString` reports `invalid byte` on valid input, and
-`base64.NewEncoding` panics `encoding alphabet includes duplicate symbols`.
-Their encoding halves do not index such a table and agree with Go.
+The vendored `encoding/hex` and `encoding/base64` build their decode tables with a
+loop for this reason: Go writes them as string constants of `\xff` bytes.
 
 ## A `type` declaration inside a function body is not scoped to its block
 

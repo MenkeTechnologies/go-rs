@@ -3636,7 +3636,10 @@ impl Compiler {
             return true;
         }
         let under = self.underlying(ty);
-        under.starts_with("func") || under.starts_with("chan ")
+        under.starts_with("func")
+            || under.starts_with("chan ")
+            || under.starts_with("[]")
+            || under.starts_with("map[")
     }
 
     /// The names of `params` and of the locals declared in `body` (not inside
@@ -3885,6 +3888,12 @@ impl Compiler {
         self.scope.as_ref().is_some_and(|s| s.has(name))
     }
 
+    /// Whether `name` on the left of `:=` is an existing variable of the current
+    /// function, which Go assigns to rather than declares.
+    fn redeclares(&self, name: &str) -> bool {
+        self.scope.is_none() || self.scope_has(name)
+    }
+
     /// `pkg.Func` naming a natively implemented stdlib function in a value
     /// position: the function literal that stands for it
     /// ([`crate::pkg::stdlib_func_value`]). `None` for anything else, including
@@ -4027,10 +4036,10 @@ impl Compiler {
                     // (The box is idempotent, so a name `emit_rhs` already
                     // knows as interface-typed is not wrapped twice.)
                     Some(e) if ty.as_ref().is_some_and(|t| self.is_iface_ty(t)) => {
-                        self.emit_rhs(name, e)?;
+                        self.emit_rhs(name, e, false)?;
                         self.emit_iface_box(e, *line);
                     }
-                    Some(e) => self.emit_rhs(name, e)?,
+                    Some(e) => self.emit_rhs(name, e, false)?,
                     None if !is_pointer && self.structs.contains(&decl_ty) => {
                         self.struct_lit(&decl_ty, &[])?
                     }
@@ -4135,7 +4144,7 @@ impl Compiler {
                     let e = &values[0];
                     let nt = self.infer(e);
                     let dt = self.type_name(e);
-                    self.emit_rhs(&names[0], e)?;
+                    self.emit_rhs(&names[0], e, self.redeclares(&names[0]))?;
                     self.types.insert(names[0].clone(), nt);
                     self.decl_types.insert(names[0].clone(), dt);
                     self.emit_declare(&names[0], *line);
@@ -4163,7 +4172,7 @@ impl Compiler {
                             }
                             t => t,
                         };
-                        self.emit_rhs(name, e)?;
+                        self.emit_rhs(name, e, self.redeclares(name))?;
                         self.types.insert(name.clone(), nt);
                         self.decl_types.insert(name.clone(), dt);
                         self.emit_declare(name, *line);
@@ -5351,7 +5360,7 @@ impl Compiler {
         match target {
             Expr::Ident(name) => {
                 if op == AssignOp::Set {
-                    self.emit_rhs(name, value)?;
+                    self.emit_rhs(name, value, true)?;
                 } else {
                     self.emit_get(name, line);
                     self.expr(value)?;
@@ -6231,6 +6240,19 @@ impl Compiler {
                         return Ok(());
                     }
                 }
+                // An untyped integer constant beside a float operand is that
+                // float: `x / (1 << 63)` divides by 2^63, which no `int64` holds.
+                if !matches!(op, BinOp::Shl | BinOp::Shr) {
+                    if self.infer(lhs) == NumType::Float {
+                        if let Some(c) = self.int_const_as_float(rhs) {
+                            return self.binary(*op, lhs, &c);
+                        }
+                    } else if self.infer(rhs) == NumType::Float {
+                        if let Some(c) = self.int_const_as_float(lhs) {
+                            return self.binary(*op, &c, rhs);
+                        }
+                    }
+                }
                 self.binary(*op, lhs, rhs)?
             }
             Expr::Call {
@@ -6574,16 +6596,19 @@ impl Compiler {
     /// Emit the right-hand side of a binding to `name`, additionally tracking
     /// when `name` becomes a statically-known closure (so a later `name(args)`
     /// dispatches directly).
-    fn emit_rhs(&mut self, name: &str, e: &Expr) -> Result<(), String> {
+    /// `declared` says the variable already exists, so the value converts to the
+    /// type recorded for it; a fresh declaration takes its type from `e`, and any
+    /// type recorded under the name belongs to a global it shadows.
+    fn emit_rhs(&mut self, name: &str, e: &Expr, declared: bool) -> Result<(), String> {
         // A stdlib function bound to a name (`pr := fmt.Println`) binds the
         // forwarding literal of its signature, as a closure: a variadic one then
         // packs its arguments and a two-result one destructures.
         if let Some(lit) = self.stdlib_func_lit(e) {
-            return self.emit_rhs(name, &lit);
+            return self.emit_rhs(name, &lit, declared);
         }
         // `s = nil` on a slice- or map-typed variable rebinds it to that type's
         // typed nil, so it goes on printing `[]` / `map[]` rather than `<nil>`.
-        if self.is_nil_literal(e) {
+        if declared && self.is_nil_literal(e) {
             if let Some(ty) = self.decl_types.get(name).cloned() {
                 if ty.starts_with("[]") || ty.starts_with("map[") {
                     self.emit_zero(&ty, 0);
@@ -6618,10 +6643,11 @@ impl Compiler {
                 self.closure_vars.remove(name);
                 self.emit_value(e)?;
                 // `s = Celsius(3)` into an interface-typed variable boxes.
-                if self
-                    .decl_types
-                    .get(name)
-                    .is_some_and(|t| self.is_iface_ty(t))
+                if declared
+                    && self
+                        .decl_types
+                        .get(name)
+                        .is_some_and(|t| self.is_iface_ty(t))
                 {
                     self.emit_iface_box(e, 0);
                 }
@@ -6690,11 +6716,25 @@ impl Compiler {
             self.b.emit(Op::LoadFloat(*n as f64), 0);
             return Ok(());
         }
+        if let Some(Expr::Float(f, _)) = self.int_const_as_float(e) {
+            self.b.emit(Op::LoadFloat(f), 0);
+            return Ok(());
+        }
         self.emit_value(e)?;
         let c = self.b.add_constant(Value::str("float64"));
         self.b.emit(Op::LoadConst(c), 0);
         self.b.emit(Op::CallBuiltin(host::GCONV, 2), 0);
         Ok(())
+    }
+
+    /// The untyped integer constant expression `e` as a float literal, or
+    /// `None` when `e` is anything else — a plain literal, which every float
+    /// context already converts, included.
+    fn int_const_as_float(&self, e: &Expr) -> Option<Expr> {
+        match e {
+            Expr::Int(_) | Expr::Rune(_) => None,
+            _ => Some(Expr::Float(self.untyped_int_const(e)? as f64, None)),
+        }
     }
 
     /// Emit `value`, then a `GSTRUCT_COPY` if its static type is a struct — Go
@@ -7409,6 +7449,9 @@ impl Compiler {
         if let Some(sig) = self.funcs.get(name) {
             return self.instantiate_results(name, &sig.results, args, targs);
         }
+        if let Expr::FuncLit { results, .. } = func.as_ref() {
+            return results.clone();
+        }
         // A natively implemented stdlib function: its declared signature
         // (`strconv.ParseUint` yields a `uint64`, not an untyped integer).
         if let Some(Expr::FuncLit { results, .. }) = self.stdlib_func_lit(func) {
@@ -8045,7 +8088,7 @@ impl Compiler {
     /// Whether `e` names a pointer held as a cell — see [`Self::cell_ptrs`] —
     /// or a local bound to one (`p := &v`, `var p *Count`), whose declared
     /// type is `*T` for a defined non-struct `T` — or an element or field
-    /// declared `*T` for a defined scalar `T` (`xs[0]` of a `[]*Count`).
+    /// declared so (`xs[0]` of a `[]*Count`).
     fn is_cell_ptr(&self, e: &Expr) -> bool {
         match e {
             Expr::Ident(n) => {
@@ -8056,11 +8099,12 @@ impl Compiler {
             }
             Expr::Index { recv, .. } => self
                 .elem_ty_of(recv)
-                .is_some_and(|t| self.is_scalar_defined_ptr(&t)),
-            Expr::Selector { recv, field } => {
-                self.is_scalar_defined_ptr(&self.field_ty(recv, field))
-            }
-            _ => false,
+                .is_some_and(|t| self.is_defined_ptr(&t)),
+            Expr::Selector { recv, field } => self.is_defined_ptr(&self.field_ty(recv, field)),
+            // `(*T)(p).m()`, `x.(*T).m()`.
+            _ => self
+                .static_ptr_ty(e)
+                .is_some_and(|t| self.is_defined_ptr(&t)),
         }
     }
 
@@ -8372,6 +8416,10 @@ impl Compiler {
     /// the type of the other operand, so one unsigned operand fixes the whole
     /// expression, and a shift takes its type from the left operand alone.
     fn u64_ty(&self, e: &Expr) -> Option<String> {
+        // `f / (1 << 63)`: the constant is above `int64`, the expression a float.
+        if self.infer(e) == NumType::Float {
+            return None;
+        }
         // A defined type over `uint64` (`type xorshift uint64`) computes as
         // its base, so it answers with the underlying type.
         let named = |t: &str| {
@@ -9025,8 +9073,9 @@ impl Compiler {
         }
     }
 
-    /// `x` when `e` is `&x` with `x` a slice or map variable, field or element
-    /// — a pointer whose pointee may be rebound through it.
+    /// `x` when `e` is `&x` with `x` a slice or map variable that has no cell of
+    /// its own ([`Self::is_addr_cell`]): the pointer addresses the object `x`
+    /// holds, so `x` is reloaded once the pointee may have been rebound.
     fn rebindable_addr<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
         let Expr::Unary {
             op: UnOp::Addr,
@@ -9036,11 +9085,8 @@ impl Compiler {
             return None;
         };
         let ty = self.underlying(&self.type_name(rhs));
-        let lvalue = matches!(
-            **rhs,
-            Expr::Ident(_) | Expr::Selector { .. } | Expr::Index { .. }
-        );
-        (lvalue && (ty.starts_with("[]") || ty.starts_with("map["))).then_some(&**rhs)
+        let celled = !matches!(&**rhs, Expr::Ident(n) if !self.is_addr_cell(n));
+        (!celled && (ty.starts_with("[]") || ty.starts_with("map["))).then_some(&**rhs)
     }
 
     fn call_inner(
@@ -9079,11 +9125,7 @@ impl Compiler {
         // `T(x)` where `T` is a type parameter: a conversion to whatever type
         // the call site resolved `T` to (the identity when it could not).
         if let Expr::Ident(n) = func {
-            if args.len() == 1
-                && self.cur_tparams.contains(n)
-                && !self.scope_has(n)
-                && !self.funcs.contains_key(n)
-            {
+            if args.len() == 1 && self.cur_tparams.contains(n) && !self.scope_has(n) {
                 self.expr(&args[0])?;
                 self.emit_get(&format!("$T_{n}"), line);
                 self.b.emit(Op::CallBuiltin(host::GCONV, 2), line);
@@ -9187,6 +9229,27 @@ impl Compiler {
                     // so writer-directed output needs no host support at all,
                     // only the rewrite. The result is `Write`'s own
                     // `(n int, err error)`, which is what Go's returns.
+                    // `fmt.Append*(b, …)` is `append(b, fmt.Sprint*(…)...)`.
+                    if let (Some(sprint), Some((b, rest))) = (
+                        field.strip_prefix("Append").map(|k| format!("Sprint{k}")),
+                        args.split_first(),
+                    ) {
+                        let text = Expr::Call {
+                            func: Box::new(Expr::Selector {
+                                recv: Box::new(Expr::Ident("fmt".to_string())),
+                                field: sprint,
+                            }),
+                            args: rest.to_vec(),
+                            spread,
+                            line,
+                        };
+                        return self.call(
+                            &Expr::Ident("append".to_string()),
+                            &[b.clone(), text],
+                            true,
+                            line,
+                        );
+                    }
                     if let Some(sprint) = match field.as_str() {
                         "Fprintf" => Some("Sprintf"),
                         "Fprint" => Some("Sprint"),

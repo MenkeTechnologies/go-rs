@@ -34,6 +34,22 @@ const INTRINSICS: &[(&str, &str)] = &[
     ("os", "fdSize"),
     ("os", "unlinkPath"),
     ("os", "rmdirPath"),
+    ("os", "statPath"),
+    ("os", "statFd"),
+    ("os", "seekFd"),
+    ("os", "dirEntries"),
+    ("os", "mkdirPath"),
+    ("os", "renamePath"),
+    ("os", "symlinkPath"),
+    ("os", "chmodPath"),
+    ("os", "chdirPath"),
+    ("os", "linkTarget"),
+    ("os", "workDir"),
+    ("os", "envValue"),
+    ("os", "envSet"),
+    ("os", "runtimeRand"),
+    ("math/rand", "runtimeRand"),
+    ("math/rand/v2", "runtimeRand"),
     ("fmt", "typeString"),
     ("fmt", "ptrElemKind"),
     ("fmt", "setPtrElem"),
@@ -65,7 +81,12 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     // `fmt`'s scanners (`goroot/fmt_scan.go`) read `os.Stdin` through an
     // `io.Reader`, so a program that calls one links `os` too.
     let uses_scan = uses_fmt_scan(&main);
-    let uses_os = uses_scan || main.imports.iter().any(|p| p == "os");
+    let reached = reached_imports(&main);
+    let uses_dir = reached.contains("path/filepath") || uses_os_dir(&main);
+    let uses_os = uses_scan || uses_dir || reached.contains("os");
+    if uses_dir || uses_full_fs(&main) {
+        load_as("io/fs", FULL_FS, &mut loaded, &mut order)?;
+    }
     // `strings.Reader` (`goroot/strings_reader.go`) is Go's own source, which
     // imports `errors`, `io` and `unicode/utf8`.
     let uses_reader = uses_strings_reader(&main);
@@ -76,6 +97,11 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     }
     if uses_os {
         for path in OS_DEPS {
+            load_recursive(path, &mut loaded, &mut order)?;
+        }
+    }
+    if uses_dir {
+        for path in OS_DIR_DEPS {
             load_recursive(path, &mut loaded, &mut order)?;
         }
     }
@@ -156,7 +182,7 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     // package-level vars, so they are spliced ahead of the program's own
     // globals — a `var out = os.Stdout` must see them already built.
     if uses_os {
-        add_os_file(&mut main, os_init_at)?;
+        add_os_file(&mut main, os_init_at, uses_dir)?;
     }
     if imports.contains("sort") {
         add_sort_source(&mut main)?;
@@ -513,7 +539,150 @@ pub const OS_SOURCE: &[&str] = &[
     "O_EXCL",
     "O_SYNC",
     "O_TRUNC",
+    "SyscallError",
+    "NewSyscallError",
+    "Expand",
+    "ExpandEnv",
+    "LookupEnv",
+    "Setenv",
+    "Unsetenv",
+    "Stat",
+    "Lstat",
+    "SameFile",
+    "ReadDir",
+    "Mkdir",
+    "MkdirAll",
+    "RemoveAll",
+    "MkdirTemp",
+    "CreateTemp",
+    "TempDir",
+    "Rename",
+    "LinkError",
+    "Symlink",
+    "Readlink",
+    "Chmod",
+    "Chdir",
+    "Getwd",
+    "IsPathSeparator",
+    "PathSeparator",
+    "PathListSeparator",
+    "DevNull",
+    "ModeDir",
+    "ModeAppend",
+    "ModeExclusive",
+    "ModeTemporary",
+    "ModeSymlink",
+    "ModeDevice",
+    "ModeNamedPipe",
+    "ModeSocket",
+    "ModeSetuid",
+    "ModeSetgid",
+    "ModeCharDevice",
+    "ModeSticky",
+    "ModeIrregular",
+    "ModeType",
+    "ModePerm",
 ];
+
+/// The first of [`OS_SOURCE`]'s names declared in `goroot/os_dir.go`; every
+/// later one is too.
+const OS_DIR_FROM: &str = "Stat";
+
+/// The `*os.File` methods `goroot/os_dir.go` declares.
+const OS_DIR_METHODS: &[&str] = &["Stat", "ReadDir", "Readdir", "Readdirnames"];
+
+/// The packages `goroot/os_dir.go` imports beyond [`OS_DEPS`].
+const OS_DIR_DEPS: &[&str] = &["errors", "path", "slices", "time"];
+
+/// The key [`parse_package`] reads the whole `io/fs` (`goroot/fs_full.go`) under.
+const FULL_FS: &str = "io/fs (full)";
+
+/// Every package `prog` imports, directly or through another source package. A
+/// package that does not resolve is reported when it is loaded.
+fn reached_imports(prog: &Program) -> HashSet<String> {
+    let mut reached = HashSet::new();
+    let mut todo = prog.imports.clone();
+    while let Some(path) = todo.pop() {
+        if !reached.insert(path.clone()) || NATIVE.contains(&path.as_str()) {
+            continue;
+        }
+        if let Ok(pkg) = parse_package(&path) {
+            todo.extend(pkg.imports.iter().cloned());
+        }
+    }
+    reached
+}
+
+/// Whether the program names `path`'s `name` for some `name` that `wanted`
+/// accepts — in an expression, or in a declared type — under whatever name the
+/// file imports the package as.
+fn names_from(prog: &Program, path: &str, wanted: &dyn Fn(&str) -> bool) -> bool {
+    let Some(alias) = prog
+        .import_names
+        .iter()
+        .find_map(|(name, p)| (p == path).then_some(name.as_str()))
+    else {
+        return false;
+    };
+    let in_type = std::cell::Cell::new(false);
+    let see = |ty: &str| {
+        map_type_names(ty, &|name| {
+            if name
+                .split_once('.')
+                .is_some_and(|(a, t)| a == alias && wanted(t))
+            {
+                in_type.set(true);
+            }
+            name.to_string()
+        });
+    };
+    for f in &prog.funcs {
+        f.params.iter().for_each(|p| see(&p.ty));
+        f.results.iter().for_each(|r| see(r));
+    }
+    for t in &prog.types {
+        t.fields.iter().for_each(|f| see(&f.ty));
+    }
+    prog.defined.iter().for_each(|(_, base)| see(base));
+    in_type.get()
+        || program_has_expr(prog, &|e| match e {
+            Expr::Selector { recv, field } => {
+                wanted(field) && matches!(&**recv, Expr::Ident(p) if p == alias)
+            }
+            Expr::FuncLit {
+                params, results, ..
+            } => {
+                params.iter().for_each(|p| see(&p.ty));
+                results.iter().for_each(|r| see(r));
+                in_type.get()
+            }
+            _ => false,
+        })
+}
+
+/// Whether the program uses the half of `os` in `goroot/os_dir.go`.
+fn uses_os_dir(prog: &Program) -> bool {
+    let from = OS_SOURCE
+        .iter()
+        .position(|n| *n == OS_DIR_FROM)
+        .unwrap_or(OS_SOURCE.len());
+    let aliased = |t: &str| matches!(t, "FileInfo" | "DirEntry");
+    names_from(prog, "os", &|t| {
+        OS_SOURCE[from..].contains(&t) || aliased(t)
+    }) || prog.imports.iter().any(|p| p == "os")
+        && program_has_expr(
+            prog,
+            &|e| matches!(e, Expr::Selector { field, .. } if OS_DIR_METHODS.contains(&field.as_str())),
+        )
+}
+
+/// Whether the program names something of `io/fs` that the subset `os` reaches
+/// (`goroot/fs.go`) does not declare.
+fn uses_full_fs(prog: &Program) -> bool {
+    names_from(prog, "io/fs", &|t| {
+        !(t.starts_with("Mode") || t.starts_with("Err") || matches!(t, "FileMode" | "PathError"))
+    })
+}
 
 /// Go's `os` declares `type PathError = fs.PathError` and `type FileMode =
 /// fs.FileMode`. go-rs has no type aliases, so the linker resolves the two
@@ -522,6 +691,8 @@ pub const OS_SOURCE: &[&str] = &[
 const OS_TYPE_ALIASES: &[(&str, &str)] = &[
     ("PathError", "io/fs.PathError"),
     ("FileMode", "io/fs.FileMode"),
+    ("FileInfo", "io/fs.FileInfo"),
+    ("DirEntry", "io/fs.DirEntry"),
 ];
 
 /// Synthesize package `os`'s Go half: the `*os.File` type, `Open` /
@@ -529,8 +700,16 @@ const OS_TYPE_ALIASES: &[(&str, &str)] = &[
 /// package-level initializers are spliced in at `at` — after those of the
 /// packages it imports ([`OS_DEPS`]), ahead of every other global, because a
 /// user global may read `os.Stdout`.
-fn add_os_file(prog: &mut Program, at: usize) -> Result<(), String> {
+fn add_os_file(prog: &mut Program, at: usize, dir: bool) -> Result<(), String> {
     let mut pkg = crate::parse(include_str!("../goroot/os_file.go"))?;
+    if dir {
+        let mut half = crate::parse(include_str!("../goroot/os_dir.go"))?;
+        pkg.import_names.append(&mut half.import_names);
+        pkg.imports.append(&mut half.imports);
+        pkg.types.append(&mut half.types);
+        pkg.funcs.append(&mut half.funcs);
+        pkg.main.append(&mut half.main);
+    }
     qualify(&mut pkg, "os", true);
     prog.types.append(&mut pkg.types);
     prog.funcs.append(&mut pkg.funcs);
@@ -1302,8 +1481,11 @@ fn parse_package(path: &str) -> Result<Rc<Program>, String> {
     if let Some(p) = PARSED.with(|c| c.borrow().get(path).cloned()) {
         return Ok(p);
     }
-    let src = resolve_source(path)
-        .ok_or_else(|| format!("go-rs: cannot find package `{path}` (not vendored)"))?;
+    let src = match path {
+        FULL_FS => include_str!("../goroot/fs_full.go").to_string(),
+        _ => resolve_source(path)
+            .ok_or_else(|| format!("go-rs: cannot find package `{path}` (not vendored)"))?,
+    };
     let prog = Rc::new(crate::parse(&src).map_err(|e| format!("{e} (in package `{path}`)"))?);
     PARSED.with(|c| c.borrow_mut().insert(path.to_string(), Rc::clone(&prog)));
     Ok(prog)
@@ -1346,10 +1528,20 @@ fn load_recursive(
     loaded: &mut HashMap<String, Program>,
     order: &mut Vec<String>,
 ) -> Result<(), String> {
+    load_as(path, path, loaded, order)
+}
+
+/// [`load_recursive`] with package `path` read from the vendored key `source`.
+fn load_as(
+    path: &str,
+    source: &str,
+    loaded: &mut HashMap<String, Program>,
+    order: &mut Vec<String>,
+) -> Result<(), String> {
     if NATIVE.contains(&path) || loaded.contains_key(path) {
         return Ok(());
     }
-    let mut prog = parse_package(path)?.as_ref().clone();
+    let mut prog = parse_package(source)?.as_ref().clone();
     // Load this package's own imports first.
     for dep in prog.imports.clone() {
         load_recursive(&dep, loaded, order)?;
@@ -1430,7 +1622,7 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
         source_half.insert(p.clone(), names);
     }
 
-    let q = Qualifier {
+    let mut q = Qualifier {
         path: path.to_string(),
         own,
         aliases,
@@ -1446,9 +1638,11 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
         } else if rename {
             t.name = q.qual(&t.name);
         }
+        let shadowed = q.shadow(&t.type_params);
         for f in &mut t.fields {
             f.ty = q.qual_type(&f.ty);
         }
+        q.own.extend(shadowed);
     }
     // `type Name <base>` over a non-struct base: named like any own type, and
     // its base may itself name one.
@@ -1484,6 +1678,7 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
         if let Some(r) = &mut f.receiver {
             r.ty = q.qual_type(&r.ty);
         }
+        let shadowed = q.shadow(&f.type_params);
         for p in &mut f.params {
             p.ty = q.qual_type(&p.ty);
         }
@@ -1503,6 +1698,7 @@ fn qualify(prog: &mut Program, path: &str, rename: bool) {
             .filter(|n| !n.is_empty())
             .collect();
         q.stmts(&mut f.body, &mut bound);
+        q.own.extend(shadowed);
     }
     for s in &mut prog.main {
         q.stmt(s, &mut HashSet::new());
@@ -1600,6 +1796,16 @@ struct Qualifier {
 }
 
 impl Qualifier {
+    /// Take the package-level names a declaration's type parameters shadow
+    /// (`func N[Int intType](n Int) Int` beside `func Int() int`) out of `own`
+    /// and return them, for the caller to put back after the declaration.
+    fn shadow(&mut self, type_params: &[String]) -> Vec<String> {
+        type_params
+            .iter()
+            .filter_map(|t| self.own.take(t))
+            .collect()
+    }
+
     fn qual(&self, name: &str) -> String {
         format!("{}.{}", self.path, name)
     }
@@ -2299,6 +2505,8 @@ fn stdlib_func_sig(pkg: &str, func: &str) -> Option<&'static str> {
     Some(match (pkg, func) {
         ("fmt", "Sprint" | "Sprintln") => "(a ...any) string",
         ("fmt", "Sprintf") => "(format string, a ...any) string",
+        ("fmt", "Append" | "Appendln") => "(b []byte, a ...any) []byte",
+        ("fmt", "Appendf") => "(b []byte, format string, a ...any) []byte",
         ("fmt", "Print" | "Println") => "(a ...any) (int, error)",
         ("fmt", "Printf") => "(format string, a ...any) (int, error)",
         ("strings", "ToUpper" | "ToLower" | "ToTitle" | "TrimSpace" | "Title") => {
