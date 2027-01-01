@@ -27,6 +27,13 @@ use fusevm::{Chunk, ChunkBuilder, Op, Value};
 /// interleave on the one thread each drain their own deferred calls.
 const DEFER_FRAME: &str = "$defers";
 
+/// The globals holding the channel a nil one stands for in a `select` receive
+/// case and in a send case. They are two because a receive and a send on one
+/// channel would meet; nothing ever sends on the first or receives on the
+/// second.
+const NIL_RECV_CHAN: &str = "$nilrecv";
+const NIL_SEND_CHAN: &str = "$nilsend";
+
 /// The static numeric category of a value — drives `/` truncation and the
 /// choice between numeric and string comparison ops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,6 +449,8 @@ struct Compiler {
     /// True when the program contains an inline `rust {}` block (a
     /// `__rust_compile(...)` call), so a bare-name call may be an FFI export.
     has_ffi: bool,
+    /// Whether a `select` was compiled ([`Compiler::emit_select_chan`]).
+    selects: bool,
     /// True while compiling a function/lambda/`main` whose body has `defer`
     /// statements — gates the defer-frame prologue and the return-time drain.
     fn_has_defer: bool,
@@ -1250,7 +1259,7 @@ fn free_expr(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
 /// Apply `f` to every expression directly in a statement (not descending into
 /// nested statements' own expressions beyond the immediate ones); used to reach
 /// function literals for capture analysis.
-fn walk_stmt_exprs(s: &Stmt, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn walk_stmt_exprs(s: &Stmt, f: &mut impl FnMut(&Expr)) {
     match s {
         Stmt::Var { init: Some(e), .. } => f(e),
         Stmt::Var { init: None, .. } => {}
@@ -2007,6 +2016,7 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         active_captures: HashMap::new(),
         debug,
         has_ffi,
+        selects: false,
         fn_has_defer: false,
         uses_panic: body_uses_panic(&prog.main)
             || prog.funcs.iter().any(|f| body_uses_panic(&f.body)),
@@ -2050,6 +2060,11 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
         c.b.emit(Op::CallBuiltin(host::GSET_PANIC_MODE, 0), 0);
         c.b.emit(Op::Pop, 0);
     }
+    // A `select` needs its two never-ready channels before any goroutine
+    // reaches it. Whether one is compiled is known only at the end, where the
+    // code making them is emitted and this jump is pointed at it.
+    let select_init = c.b.emit(Op::Jump(0), 0);
+    let prologue = c.b.current_pos();
     // Publish every concrete type's method set, which is the half of Go's
     // interface satisfaction rule the run time has to look up. A program with no
     // methods at all registers nothing; one with methods pays a constant load
@@ -2139,6 +2154,18 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
             c.compile_lambda(i)?;
             i += 1;
         }
+        let mut init_at = prologue;
+        if c.selects {
+            init_at = c.b.current_pos();
+            for never in [NIL_RECV_CHAN, NIL_SEND_CHAN] {
+                c.b.emit(Op::LoadInt(0), 0);
+                c.b.emit(Op::ChanMake, 0);
+                let idx = c.b.add_name(never);
+                c.b.emit(Op::SetVar(idx), 0);
+            }
+            c.b.emit(Op::Jump(prologue), 0);
+        }
+        c.b.patch_jump(select_init, init_at);
         let after = c.b.current_pos();
         c.b.patch_jump(skip, after);
     }
@@ -4822,7 +4849,7 @@ impl Compiler {
                 self.decl_types.insert(name.clone(), base_type(&bound_ty));
                 // `case *T:` of a defined scalar binds the variable's cell,
                 // which a value method reads through (`Self::is_cell_ptr`).
-                if self.is_defined_ptr(&bound_ty) {
+                if bound_ty.starts_with('*') {
                     self.ptr_types.insert(name.clone(), bound_ty.clone());
                 }
                 self.emit_declare(name, line);
@@ -4952,6 +4979,24 @@ impl Compiler {
         self.b.emit(op, line);
     }
 
+    /// Replace a nil channel on the stack, in a `select` case, by the program's
+    /// own channel `never` ([`NIL_RECV_CHAN`] / [`NIL_SEND_CHAN`]): a case on a
+    /// nil channel is never ready, and the scheduler names a channel by an
+    /// index, as which a nil reads as the first one made.
+    fn emit_select_chan(&mut self, never: &str, line: u32) {
+        self.selects = true;
+        self.b.emit(Op::CallBuiltin(host::GCHAN_HANDLE, 1), line);
+        self.b.emit(Op::Dup, line);
+        self.b.emit(Op::LoadInt(-1), line);
+        self.b.emit(Op::NumEq, line);
+        let known = self.b.emit(Op::JumpIfFalse(0), line);
+        self.b.emit(Op::Pop, line);
+        let idx = self.b.add_name(never);
+        self.b.emit(Op::GetVar(idx), line);
+        let end = self.b.current_pos();
+        self.b.patch_jump(known, end);
+    }
+
     fn compile_select(
         &mut self,
         cases: &[SelectClause],
@@ -4967,6 +5012,7 @@ impl Compiler {
             match &c.comm {
                 SelectComm::Recv { chan, .. } => {
                     self.expr(chan)?;
+                    self.emit_select_chan(NIL_RECV_CHAN, line);
                     self.b.emit(Op::LoadInt(1), line); // is_recv = 1
                     self.b.emit(Op::LoadInt(0), line); // (no send value)
                 }
@@ -4977,6 +5023,7 @@ impl Compiler {
                     self.b
                         .emit(Op::CallBuiltin(host::GCHAN_SEND_CHECK, 1), line);
                     self.emit_panic_check(line);
+                    self.emit_select_chan(NIL_SEND_CHAN, line);
                     self.b.emit(Op::LoadInt(0), line); // is_recv = 0
                     self.expr(val)?;
                 }
@@ -7072,6 +7119,8 @@ impl Compiler {
                     // A value receiver is copied even when `recv` is a
                     // pointer: `f := p.Get` binds `*p` as it is now.
                     self.expr(recv)?;
+                    self.b.emit(Op::CallBuiltin(host::GDEREF, 1), 0);
+                    self.emit_panic_check(0);
                     self.b.emit(Op::CallBuiltin(host::GSTRUCT_COPY, 1), 0);
                 } else {
                     self.emit_value(recv)?;
@@ -7283,20 +7332,20 @@ impl Compiler {
             self.b.emit(Op::StrEq, line);
             let jf = self.b.emit(Op::JumpIfFalse(0), line);
             self.emit_get(&recv_tmp, line);
-            // A defined type's method takes the value, not its interface box.
-            if self.defined_types.contains_key(t) {
-                self.b.emit(Op::CallBuiltin(host::GUNNAME, 1), line);
-                // Through a `*T` box the receiver is the pointer, and a value
-                // method takes what it points at (`(*p).M()`): a scalar's
-                // cell, or the `Ptr` to a defined slice or map (`&IntHeap{…}`
-                // in a `heap.Interface`). A `T` box holds the value itself,
-                // which `GDEREF` passes through.
-                if self
-                    .value_recv_methods
-                    .contains(&(t.clone(), method.to_string()))
-                {
-                    self.b.emit(Op::CallBuiltin(host::GDEREF, 1), line);
-                }
+            // A method takes the value, not its interface box: a defined
+            // type's, or the one around a nil `*T`.
+            self.b.emit(Op::CallBuiltin(host::GUNNAME, 1), line);
+            // Through a `*T` box the receiver is the pointer, and a value
+            // method takes what it points at (`(*p).M()`): a scalar's cell, or
+            // the `Ptr` to a defined slice or map (`&IntHeap{…}` in a
+            // `heap.Interface`). Of a nil one that is a panic. A `T` box holds
+            // the value itself, which `GDEREF` passes through.
+            if self
+                .value_recv_methods
+                .contains(&(t.clone(), method.to_string()))
+            {
+                self.b.emit(Op::CallBuiltin(host::GDEREF, 1), line);
+                self.emit_panic_check(line);
             }
             // The dispatch arm knows the concrete type, so the value-vs-pointer
             // receiver question is answerable here even though the static type
@@ -7904,7 +7953,7 @@ impl Compiler {
         self.b.emit(Op::LoadInt(0), line);
         self.b.emit(Op::CallBuiltin(host::GINDEX_GET, 2), line);
         // The pointer leaves its interface box for the `*T` variable.
-        if scalar_ptr.is_some() {
+        if declared_ptr || scalar_ptr.is_some() {
             self.b.emit(Op::CallBuiltin(host::GUNNAME, 1), line);
         }
         self.types.insert(hit.clone(), NumType::Unknown);
@@ -8245,6 +8294,14 @@ impl Compiler {
                 None => self.is_defined_ptr(&t).then_some(t),
             }
         });
+        // Any other pointer names its own type at run time unless it is nil:
+        // an interface holding a nil `*T` still holds a `*T`.
+        if let (None, Some(t)) = (&ptr_tag, self.static_ptr_ty(e)) {
+            let c = self.b.add_constant(Value::str(t));
+            self.b.emit(Op::LoadConst(c), line);
+            self.b.emit(Op::CallBuiltin(host::GNIL_BOX, 2), line);
+            return;
+        }
         let tag = match ptr_tag {
             Some(tag) => tag,
             None if self.defined_types.contains_key(&ty) => ty,

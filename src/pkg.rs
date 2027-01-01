@@ -12,6 +12,7 @@
 //! be expressed in portable Go. Everything else is loaded from source.
 
 use crate::ast::*;
+use crate::compiler::{free_stmt, walk_stmt_exprs};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1230,21 +1231,21 @@ fn add_stringify(prog: &mut Program) {
             vec![],
         )
     };
-    // The third element marks a `*T` arm whose method has a value receiver:
-    // called through a nil pointer it dereferences nil, and `fmt`'s
-    // `catchPanic` prints a nil pointer receiver's panic as `<nil>`. The arm
-    // returns the operand unrendered instead, which prints the same.
+    // The third element marks a `*T` arm whose method dereferences a nil
+    // receiver ([`derefs_nil_receiver`]): `fmt`'s `catchPanic` prints a nil
+    // pointer receiver's panic as `<nil>`. The arm returns the operand
+    // unrendered instead, which prints the same.
     let mut arms: Vec<(String, Expr, bool)> = Vec::new();
     for (ty, on_value, on_ptr) in &reach {
         if !shown.structs.contains(ty.as_str()) && !prog.defined.iter().any(|(n, _)| n == ty) {
             arms.push((ty.clone(), method_call(on_ptr), false));
             continue;
         }
+        let nil_guard = derefs_nil_receiver(prog, ty, on_ptr);
         if let Some(m) = on_value {
             arms.push((ty.clone(), method_call(m), false));
         }
-        let by_value = *on_value == Some(*on_ptr);
-        arms.push((format!("*{ty}"), method_call(on_ptr), by_value));
+        arms.push((format!("*{ty}"), method_call(on_ptr), nil_guard));
     }
     // A struct that prints some field through a method: `$withFields($t,
     // "F", rendered, …)` copies it with those fields replaced. The pointer
@@ -1438,6 +1439,39 @@ impl ShownTypes {
             None => shows(fty).then_some(None),
         }
     }
+}
+
+/// Whether calling `method` on a nil `*ty` panics. It does through a value
+/// receiver and through promotion, both of which read the pointee. A pointer
+/// receiver the method never names, or compares with `nil`, is a method
+/// written to take one.
+fn derefs_nil_receiver(prog: &Program, ty: &str, method: &str) -> bool {
+    let declared = prog.funcs.iter().find(|f| {
+        f.name == method
+            && f.receiver
+                .as_ref()
+                .is_some_and(|r| r.ty.strip_prefix('*') == Some(ty))
+    });
+    let Some(f) = declared else { return true };
+    let recv = f.receiver.as_ref().map_or("", |r| r.name.as_str());
+    let mut named = HashSet::new();
+    let mut nil_checked = false;
+    for s in &f.body {
+        free_stmt(s, &mut HashSet::new(), &mut named);
+        walk_stmt_exprs(s, &mut |e| nil_checked |= compares_nil(e, recv));
+    }
+    named.contains(recv) && !nil_checked
+}
+
+/// Whether `e` holds the comparison `name == nil` or `name != nil`.
+fn compares_nil(e: &Expr, name: &str) -> bool {
+    let Expr::Binary { op, lhs, rhs } = e else {
+        return false;
+    };
+    let is = |e: &Expr, n: &str| matches!(e, Expr::Ident(i) if i == n);
+    matches!(op, BinOp::Eq | BinOp::Ne) && is(lhs, name) && is(rhs, "nil")
+        || compares_nil(lhs, name)
+        || compares_nil(rhs, name)
 }
 
 /// Whether type `ty` has a zero-argument `method` — `Some(on_value)` with

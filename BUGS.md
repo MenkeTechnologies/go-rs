@@ -39,29 +39,6 @@ a slice of one held in an interface, and an exported struct field
 (`$withFields`). A map nested inside a struct field or a slice element is
 formatted by the host, which cannot call a method.
 
-## A nil pointer in an interface compares equal to nil
-
-```go
-type E struct{}
-func (e *E) Error() string { return "boom" }
-var p *E = nil
-var i error = p
-fmt.Println(i == nil)   // go: false   go-rs: true
-fmt.Printf("%T\n", i)   // go: *main.E go-rs: <nil>
-_, ok := i.(*E)         // go: true    go-rs: false
-```
-
-An interface value in Go is a (type, value) pair, and it is nil only when both
-halves are. A nil `*E` stored in an `error` therefore carries a type and is not
-nil — the classic "returned a nil pointer, the caller's `err != nil` fired
-anyway" trap, and the one case where getting this wrong changes control flow
-rather than output. go-rs represents a nil pointer as `Value::Undef`, which
-`go_type_name` maps to `<nil>`, so the pointee type is gone by the time the
-comparison, the assertion, or `%T` asks for it.
-
-A nil slice keeps its type because it is a `HostObj::Slice`, while
-a nil pointer keeps none because it is the same `Undef` every other nil is.
-Giving nil pointers a typed representation closes this.
 ## A call passes at most 255 arguments
 
 ```go
@@ -214,67 +191,6 @@ element, and `jit::is_trace_op_allowed_at` refuses any `Op::CallBuiltin`
 outright. That one is representational — a Go slice is a handle into go-rs's own
 heap, not a `fusevm::Value::Array`, so there is no native op that can read an
 element.
-
-## A `select` whose send case must block deadlocks — waiting on a fusevm release
-
-```go
-out := make(chan int)
-go func() {
-    for i := 0; i < 3; i++ {
-        select {
-        case out <- i:          // parks, and is never revisited
-        }
-    }
-}()
-for i := 0; i < 3; i++ { <-out }   // go: 3   go-rs: deadlock
-```
-
-The order is what decides it. A `select` that runs *after* a peer parked works —
-`try_select` reads live channel state and finds the parked sender — which is why
-a receive case fed by a blocked sender is fine, and why the corpus file covers
-that shape. It is a `select` that parks *first* that is lost.
-
-Two things in `fusevm-0.26.7/src/sched.rs` combine:
-
-- A select's send case does not register in the channel's `send_q`
-  (`SchedReq::Select` pushes the goroutine onto `select_waiters` instead,
-  `:280`), so a later receiver looking for a partner cannot see it.
-- The parking paths do not re-check waiting selects. `SchedReq::Recv`,
-  `RecvOk` and `Send` each call `recheck_selects()` only on the branch where
-  they *succeeded* (`:245`, `:255`, `:266`); the `else` branch that parks the
-  goroutine does not (`:248`, `:258`, `:269`).
-
-So the receiver parks without waking the select, and the select waits for a
-receiver it was never told about. Closing it upstream is either half: register
-select cases in the channel queues, or re-check waiters when a goroutine parks.
-The frontend cannot reach it — `Op::Select` is the only primitive that can wait
-on several channels at once, and a two-case cancellation `select` is exactly
-what it exists for.
-
-## A nil channel in a `select` aliases the first channel made — waiting on a fusevm release
-
-```go
-real0 := make(chan int, 1)
-real0 <- 111
-var nilch chan int
-select {
-case v := <-nilch:  fmt.Println("nil-fired", v)   // go-rs takes this case
-default:            fmt.Println("default")        // go takes this one
-}
-```
-
-Go blocks forever on a nil channel, so a `select` over one takes its `default`.
-go-rs evaluates the nil to `Value::Undef`, `SchedReq::Select` reads the case's
-channel with `to_int()`, and the result is `0` — the id of the *first* channel
-the program made. The case is therefore ready whenever that unrelated channel
-is, and takes its value: above, `real0` loses the `111` it was holding and the
-program then deadlocks waiting for it.
-
-This is the worse of the two, because it is a silent wrong answer rather than a
-hang. It needs an id that cannot collide with a real channel — the ids are
-indices into the scheduler's `chans` vector, so `0` is a valid one and the
-frontend has no sentinel it can emit instead: `try_recv` on an out-of-range id
-raises a panic rather than blocking, which is not what a nil channel does.
 
 ## A package variable whose initializer does not show its type has no address
 
