@@ -17,6 +17,7 @@ pub mod dap;
 pub mod embed;
 pub mod escape;
 pub mod host;
+pub mod instances;
 mod isprint;
 pub mod lexer;
 pub mod lsp;

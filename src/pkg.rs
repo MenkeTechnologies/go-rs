@@ -57,6 +57,7 @@ const INTRINSICS: &[(&str, &str)] = &[
     ("syscall", "strerror"),
     ("syscall", "sysConst"),
     ("slices", "sliceOverlap"),
+    ("sync", "fatal"),
     ("time", "nowNano"),
     ("time", "monoNano"),
     ("time", "sleepHint"),
@@ -159,7 +160,7 @@ pub fn link(mut main: Program) -> Result<Program, String> {
     // `NumError` implies the `fmt.Errorf` types too.
     let strconv_errors = uses_strconv_error(&main);
     if uses_errorf(&main) || strconv_errors {
-        add_errorf_type(&mut main);
+        add_errorf_type(&mut main)?;
     }
     if strconv_errors {
         add_num_error_type(&mut main);
@@ -941,63 +942,46 @@ fn add_strings_reader(prog: &mut Program) -> Result<(), String> {
     Ok(())
 }
 
-/// Synthesize the three error types `fmt.Errorf` constructs, mirroring Go's
-/// `fmt/errors.go`: a plain message error when the format wraps nothing, a
-/// `wrapError` (`Unwrap() error`) for one `%w`, and a `wrapErrors`
-/// (`Unwrap() []error`) for several. Each has a message field `s` returned by
-/// `Error()`; the compiler picks the type at the `fmt.Errorf` call site from the
-/// `%w` verbs in the format.
-fn add_errorf_type(prog: &mut Program) {
-    /// `func (e *T) name() ret { return e.field }`
-    fn getter(ty: &str, name: &str, field: &str, ret: &str) -> Func {
-        Func {
-            name: name.to_string(),
-            receiver: Some(Param {
-                name: "e".to_string(),
-                ty: format!("*{ty}"),
-            }),
-            params: vec![],
-            variadic: false,
-            results: vec![ret.to_string()],
-            result_names: vec![String::new()],
-            type_params: Vec::new(),
-            body: vec![Stmt::Return(
-                vec![Expr::Selector {
-                    recv: Box::new(Expr::Ident("e".to_string())),
-                    field: field.to_string(),
-                }],
-                0,
-            )],
-            line: 0,
-        }
-    }
-    let msg = Param {
-        name: "s".to_string(),
-        ty: "string".to_string(),
-    };
-    for (ty, extra, unwrap_ret) in [
-        ("$errorString", None, None),
-        ("$wrapError", Some(("err", "error")), Some("error")),
-        ("$wrapErrors", Some(("errs", "[]error")), Some("[]error")),
-    ] {
-        let mut fields = vec![msg.clone()];
-        if let Some((name, fty)) = extra {
-            fields.push(Param {
-                name: name.to_string(),
-                ty: fty.to_string(),
-            });
-        }
-        prog.types.push(StructDecl {
-            name: ty.to_string(),
-            fields,
-            embedded: Vec::new(),
-            type_params: Vec::new(),
-        });
-        prog.funcs.push(getter(ty, "Error", "s", "string"));
-        if let (Some((field, _)), Some(ret)) = (extra, unwrap_ret) {
-            prog.funcs.push(getter(ty, "Unwrap", field, ret));
-        }
-    }
+/// Link `fmt.Errorf` (`goroot/fmt_errors.go`) with the types of the errors it
+/// returns, and `$errorString`, the one every error that wraps nothing has: a
+/// message field `s` its `Error()` returns. The compiler builds that one in
+/// place when a literal format has no `%w`.
+fn add_errorf_type(prog: &mut Program) -> Result<(), String> {
+    let mut pkg = crate::parse(include_str!("../goroot/fmt_errors.go"))?;
+    qualify(&mut pkg, "fmt", true);
+    prog.types.append(&mut pkg.types);
+    prog.funcs.append(&mut pkg.funcs);
+    prog.types.push(StructDecl {
+        name: "$errorString".to_string(),
+        fields: vec![Param {
+            name: "s".to_string(),
+            ty: "string".to_string(),
+        }],
+        embedded: Vec::new(),
+        type_params: Vec::new(),
+    });
+    prog.funcs.push(Func {
+        name: "Error".to_string(),
+        receiver: Some(Param {
+            name: "e".to_string(),
+            ty: "*$errorString".to_string(),
+        }),
+        params: vec![],
+        variadic: false,
+        results: vec!["string".to_string()],
+        result_names: vec![String::new()],
+        type_params: Vec::new(),
+        inference: Inference::default(),
+        body: vec![Stmt::Return(
+            vec![Expr::Selector {
+                recv: Box::new(Expr::Ident("e".to_string())),
+                field: "s".to_string(),
+            }],
+            0,
+        )],
+        line: 0,
+    });
+    Ok(())
 }
 
 /// Synthesize `strconv.NumError` — the error type Go's `strconv` conversions
@@ -1342,6 +1326,7 @@ fn add_stringify(prog: &mut Program) {
         results: vec!["any".to_string()],
         result_names: vec![String::new()],
         type_params: Vec::new(),
+        inference: Inference::default(),
         body: vec![
             Stmt::TypeSwitch {
                 init: None,
@@ -2539,6 +2524,7 @@ fn stdlib_func_sig(pkg: &str, func: &str) -> Option<&'static str> {
     Some(match (pkg, func) {
         ("fmt", "Sprint" | "Sprintln") => "(a ...any) string",
         ("fmt", "Sprintf") => "(format string, a ...any) string",
+        ("fmt", "Errorf") => "(format string, a ...any) error",
         ("fmt", "Append" | "Appendln") => "(b []byte, a ...any) []byte",
         ("fmt", "Appendf") => "(b []byte, format string, a ...any) []byte",
         ("fmt", "Print" | "Println") => "(a ...any) (int, error)",

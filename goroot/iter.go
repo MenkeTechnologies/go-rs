@@ -38,7 +38,7 @@ type Seq2[K, V any] func(yield func(K, V) bool)
 //
 // Stop ends the iteration. It is valid to call stop multiple times
 // and when next has already returned false.
-func Pull[V any](seq Seq[V]) (func() (V, bool), func()) {
+func Pull[V any](seq func(yield func(V) bool)) (func() (V, bool), func()) {
 	var zero V
 	started := false
 	done := false
@@ -96,7 +96,7 @@ func Pull[V any](seq Seq[V]) (func() (V, bool), func()) {
 //
 // Stop ends the iteration. It is valid to call stop multiple times
 // and when next has already returned false.
-func Pull2[K, V any](seq Seq2[K, V]) (func() (K, V, bool), func()) {
+func Pull2[K, V any](seq func(yield func(K, V) bool)) (func() (K, V, bool), func()) {
 	var zk K
 	var zv V
 	started := false

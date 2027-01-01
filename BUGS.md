@@ -297,25 +297,6 @@ does `x.(error)`. The dynamic-type half of the message is Go's too: the
 synthesized `errors` type is named `*errors.errorString` (re-measured at go-rs
 0.1.14 against go1.27.2), so only the interface's spelling differs.
 
-## `fmt.Errorf` used as a value panics
-
-```go
-ef := fmt.Errorf            // go: an error-building func   go-rs: panic: nil pointer dereference
-```
-
-Every other natively implemented stdlib function is a value: `pkg::stdlib_func_value`
-writes a literal of its signature that forwards to the call
-(`func(a ...any) (int, error) { return fmt.Println(a...) }`), and the selector
-lowers to it (`parity-scripts/stdlib_func_value.go`). `fmt.Errorf` is left out
-because the forward would be wrong rather than missing: `Errorf` picks its
-result type (plain, `*wrapError`, `*wrapErrors`) by counting the `%w` verbs in
-its format at compile time, and inside the forwarder the format is a parameter,
-so `%w` would wrap nothing. Closing it needs `Errorf`'s wrap decision moved to
-run time.
-
-`%T` of any function value — a literal, a declared function or one of these —
-prints `func()`, not its signature.
-
 ## The heap is never collected, so a print in a loop retains its result
 
 `heap_alloc` only pushes; nothing frees, and `heap_reset` runs once per program.
@@ -366,23 +347,6 @@ real sleep between reads, and wakes in deadline order among sleepers. A sleeping
 goroutine therefore always counts as runnable: a program whose only other
 goroutines are blocked forever waits out its sleepers rather than reporting a
 deadlock, as Go does, but it burns a wakeup per millisecond while it does.
-
-## A generic function reached as a value is not told its type arguments
-
-```go
-func zero[T any]() T { var z T; return z }
-f := zero[int]
-fmt.Println(f())                     // go: 0        go-rs: <nil>
-next, stop := iter.Pull(seq)         // after the sequence ends:
-v, ok := next()                      // go: 0 false  go-rs: <nil> false
-```
-
-A generic function called by name receives its type arguments at the call, and
-a method of a generic type reads them off its receiver, where the literal that
-built the value recorded them (`host::STRUCT_TARGS`). A generic function called
-through a function value or by a `go` / `defer` statement, and `iter.Pull`'s
-vendored body, have neither source: `T(x)` is the identity there and `var z T`
-is the nil that arithmetic and concatenation treat as the identity.
 
 ## `%#v` of a nil pointer reached through an untyped value
 
@@ -520,17 +484,25 @@ parity the port also has to fuse `x*y + z` into one rounding wherever Go's
 compiler does, which on arm64 (and not on amd64) is every such expression —
 the same reason a user's own `a*b + c` can differ from Go on arm64.
 
-## Constant folding keeps a signed zero
+## Negating a named floating-point zero constant gives a signed zero
 
 ```go
-fmt.Println(-float32(0))   // go: 0     go-rs: -0
+const z = 0.0
+fmt.Println(-z)   // go: 0     go-rs: -0
 ```
 
-Go's constants are exact rationals with no signed zero, so `-float32(0)` folds
-to `0` at compile time. go-rs evaluates the negation at run time on an IEEE
-`f64`, which does have `-0`. A *variable* zero is right in both (`z := float32(0);
--z` prints `-0` in each). Closing it needs the same constant-evaluation pass the
-overflow diagnosis above wants.
+Go's constants have no signed zero. A written one (`-0.0`, `-float32(0)`) is
+folded to `0`; a named constant is a value by the time it is negated, and a
+*variable* zero does give `-0` in both.
+
+## `%T` of an `iter.Seq` value names its underlying type
+
+```go
+fmt.Printf("%T\n", slices.Values([]int{1}))   // go: iter.Seq[int]   go-rs: func(func(int) bool)
+```
+
+The parser reads `iter.Seq[V]` and `iter.Seq2[K, V]` as the function types they
+are defined over, which is what a call infers its type arguments from.
 
 ## A string cannot hold invalid UTF-8
 
@@ -558,64 +530,6 @@ string constant of bytes (`rev8tab`) — `bits.Reverse8(1)` is `194` (the first
 byte of U+0080's encoding) where Go answers `128`.
 The vendored `encoding/hex` and `encoding/base64` build their decode tables with a
 loop for this reason: Go writes them as string constants of `\xff` bytes.
-
-## A `type` declaration inside a function body is not scoped to its block
-
-```go
-func a() { type T struct{ X int } }
-func b() { type T struct{ Y string } }   // go: two types   go-rs: one, from `b`
-```
-
-A body-local `type` is parsed and hoisted to the program's declarations, which
-is where the compiler reads every type from. That is right for everything the
-name is observable through — `%T` prints `main.T` whether the declaration was
-local or package-level — and wrong only when two blocks declare *different*
-types under one name, where the last one parsed wins (`fmt.Printf("%+v", T{1})`
-in `a` prints `{Y:1}` at go-rs 0.1.14). A local declaration that
-shadows a package-level name has the same collision.
-
-Closing it needs a scope chain in the parser and mangled names in the program,
-so that `T` in `a` and `T` in `b` are two entries. The gate for what does work
-is `parity-scripts/local_type_decl.go`.
-
-Re-assessed: the `%T` hazard that made this look worse than it is can be
-designed out. Mangle only on an actual collision — a local type name declared
-once in the whole program, which is every existing program, keeps its name and
-its `%T` output untouched, and only the second declaration of a shared name
-needs a display name beside its mangled one. What remains is the part that was
-always the work: a rename walker over one function body's *type positions*,
-where a reference may precede the declaration. It is tractable and it is the
-lowest-value item on the list — the collision needs two same-named local types
-in one program to be observable at all.
-
-## `%w` outside `fmt.Errorf` renders instead of reporting
-
-```go
-fmt.Printf("%w\n", errors.New("gone"))
-// go:    %!w(*errors.errorString=&{gone})
-// go-rs: gone
-```
-
-`%w` is `fmt.Errorf`'s wrap verb; `Printf` rejects it. go-rs lowers `Errorf` to
-the same `Sprintf` (reading `%w` off the format separately to pick the wrap
-type), so the one format path has to accept `%w` and render it as `%v`. Keeping
-`Errorf` correct is worth more than rejecting a verb that is only ever written
-inside it. Separating them means giving `Errorf` its own formatter entry point.
-
-## A written generic type is erased to its bare name
-
-```go
-type Pair[K comparable, V any] struct{ Key K; Val V }
-fmt.Printf("%T\n", []Pair[string, int]{})   // go: []main.Pair[string,int]
-                                            // go-rs: []main.Pair
-var v any = &Node[float64]{}
-_, ok := v.(*Node[int])                     // go: false   go-rs: true
-```
-
-A generic *value* carries its type arguments, so `%T` and `%#v` of one name
-them. A written type does not: the parser drops the bracketed arguments, so a
-slice of an instantiation is named without them, and an assertion or type
-switch cannot tell two instantiations of one type apart.
 
 ## There is no type checker, so most type and scope errors build
 

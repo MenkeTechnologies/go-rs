@@ -217,6 +217,7 @@ struct FuncSig {
 struct GenericFn {
     tparams: Vec<String>,
     param_tys: Vec<String>,
+    cores: Vec<(String, String)>,
     variadic: bool,
 }
 
@@ -224,6 +225,8 @@ struct GenericFn {
 struct LambdaInfo {
     /// The type parameters of the generic function the literal sits in.
     tparams: Vec<String>,
+    /// [`Compiler::cur_cores`] of that function.
+    cores: Vec<(String, String)>,
     /// The enclosing function's non-escaping variables the literal can name.
     stack_slices: HashSet<String>,
     params: Vec<Param>,
@@ -484,6 +487,9 @@ struct Compiler {
     /// The type parameters in scope in the function being compiled. Each is
     /// bound at run time in a local named `$T_<name>` ([`host::GTARG`]).
     cur_tparams: Vec<String>,
+    /// Those of them whose constraint has one composite core type, with it
+    /// ([`crate::ast::Inference::cores`]).
+    cur_cores: Vec<(String, String)>,
     /// Explicit type arguments of the instantiated callee being lowered
     /// (`F[int](x)`), consumed by the call that follows.
     explicit_targs: Option<Vec<String>>,
@@ -728,6 +734,24 @@ fn unify_type(pattern: &str, actual: &str, tparams: &[String], bound: &mut [Opti
     if let (Some((pk, pv)), Some((ak, av))) = (map_split(pattern), map_split(actual)) {
         unify_type(pk, ak, tparams, bound);
         unify_type(pv, av, tparams, bound);
+        return;
+    }
+    if let (Some(p), Some(a)) = (func_sig(pattern), func_sig(actual)) {
+        let types = |s: &crate::ast::FuncSig| [s.params.clone(), s.results.clone()].concat();
+        for (p, a) in types(&p).iter().zip(&types(&a)) {
+            unify_type(p, a, tparams, bound);
+        }
+        return;
+    }
+    // `Stack[T]` against an instance of `Stack`.
+    let instance = pattern.split_once('[').zip(host::instance_parts(actual));
+    if let Some(((base, params), (actual_base, targs))) = instance {
+        let params = split_type_list(params.strip_suffix(']').unwrap_or(params));
+        if base == actual_base && params.len() == targs.len() {
+            for (p, a) in params.iter().zip(targs.iter()) {
+                unify_type(p, a, tparams, bound);
+            }
+        }
     }
 }
 
@@ -1595,6 +1619,7 @@ fn iface_method_stub(sig: &str) -> Func {
         body: Vec::new(),
         line: 0,
         type_params: Vec::new(),
+        inference: Inference::default(),
     }
 }
 
@@ -1646,10 +1671,23 @@ fn forwarder(outer: &str, inner: &str, src: &Func) -> Func {
         body,
         line: src.line,
         type_params: Vec::new(),
+        inference: Inference::default(),
     }
 }
 
 fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
+    host::clear_instances();
+    for i in &prog.instances {
+        let targs = i.args.iter().map(|a| canonical_ty(a)).collect();
+        host::register_instance(i.name.clone(), i.base.clone(), targs);
+    }
+    compile_program(prog, debug).map_err(|e| match prog.instances.is_empty() {
+        true => e,
+        false => host::show_instances(&e),
+    })
+}
+
+fn compile_program(prog: &Program, debug: bool) -> Result<Chunk, String> {
     // Promotion is a source-level rewrite: the forwarders join the program's
     // own functions before anything else looks at the method set.
     // Block scoping is one too: a shadowing declaration is renamed apart
@@ -2038,13 +2076,15 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
                     f.name.clone(),
                     GenericFn {
                         tparams: f.type_params.clone(),
-                        param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
+                        param_tys: f.inference.params.clone(),
+                        cores: f.inference.cores.clone(),
                         variadic: f.variadic,
                     },
                 )
             })
             .collect(),
         cur_tparams: Vec::new(),
+        cur_cores: Vec::new(),
         explicit_targs: None,
         yield_reads_globals: false,
         active_cell_captures: HashSet::new(),
@@ -2071,6 +2111,15 @@ fn compile_with(prog: &Program, debug: bool) -> Result<Chunk, String> {
     // and a call per type, once, in the prologue. (It cannot be gated on the
     // program naming an interface: `error` is predeclared, so every program can
     // test against one without declaring anything.)
+    for i in &prog.instances {
+        for text in [&i.name, &i.base].into_iter().chain(&i.args) {
+            let text = c.b.add_constant(Value::str(canonical_ty(text)));
+            c.b.emit(Op::LoadConst(text), 0);
+        }
+        let argc = i.args.len() as u8 + 2;
+        c.b.emit(Op::CallBuiltin(host::GREG_INSTANCE, argc), 0);
+        c.b.emit(Op::Pop, 0);
+    }
     if !type_methods.is_empty() {
         for (ty, ms) in &type_methods {
             let t = c.b.add_constant(Value::str(ty.clone()));
@@ -2302,6 +2351,8 @@ impl Compiler {
         } else {
             analysis_params.clone()
         };
+        self.cur_tparams = f.type_params.clone();
+        self.cur_cores = f.inference.cores.clone();
         (self.addr_cells, self.addr_untyped) = self.addr_scalar_vars(&addr_params, &f.body);
         self.boxed.extend(self.addr_cells.iter().cloned());
 
@@ -2314,7 +2365,6 @@ impl Compiler {
 
         // A generic function (or a method of a generic type) binds the type
         // arguments its caller resolved into locals `$T_<param>`.
-        self.cur_tparams = f.type_params.clone();
         if !f.type_params.is_empty() {
             for (i, tp) in f.type_params.iter().enumerate() {
                 match &f.receiver {
@@ -2366,6 +2416,7 @@ impl Compiler {
 
         self.fn_has_defer = false;
         self.cur_tparams = Vec::new();
+        self.cur_cores = Vec::new();
         self.stack_slices = HashSet::new();
         self.boxed = HashSet::new();
         self.addr_cells = HashSet::new();
@@ -2426,6 +2477,7 @@ impl Compiler {
         self.lambdas.push(LambdaInfo {
             capture_ptr_types,
             tparams: self.cur_tparams.clone(),
+            cores: self.cur_cores.clone(),
             stack_slices: self.stack_slices.clone(),
             params: params.to_vec(),
             body: body.to_vec(),
@@ -2660,7 +2712,10 @@ impl Compiler {
     /// temporaries the closure captures, which is when Go evaluates them for
     /// both `defer` and `go`. Returns the closure's lambda id.
     fn emit_snapshot_call(&mut self, call: &Expr, stmt: &str, line: u32) -> Result<i64, String> {
-        let Expr::Call { func, args, .. } = call else {
+        let Expr::Call {
+            func, args, spread, ..
+        } = call
+        else {
             return Err(format!(
                 "go-rs: `{stmt}` requires a function call (line {line})"
             ));
@@ -2731,7 +2786,7 @@ impl Compiler {
         let body = vec![Stmt::ExprStmt(Expr::Call {
             func: Box::new(new_func),
             args: new_args,
-            spread: false,
+            spread: *spread,
             line,
         })];
         Ok(self.emit_funclit(&[], &body, false, &[], &[]))
@@ -2871,6 +2926,7 @@ impl Compiler {
         let results = self.lambdas[id].results.clone();
         let result_names = self.lambdas[id].result_names.clone();
         self.cur_tparams = self.lambdas[id].tparams.clone();
+        self.cur_cores = self.lambdas[id].cores.clone();
         self.fn_results = results.clone();
         {
             let (ps, rn, b) = (
@@ -3534,6 +3590,13 @@ impl Compiler {
                 unify_type(&pty, &aty, tparams, &mut bound);
             }
         }
+        // `M ~map[K]V`: what `M` is fixes `K` and `V`.
+        for (param, core) in &g.cores {
+            let i = tparams.iter().position(|t| t == param);
+            if let Some(m) = i.and_then(|i| bound[i].clone()) {
+                unify_type(core, &self.underlying(&m), tparams, &mut bound);
+            }
+        }
         Some(bound)
     }
 
@@ -3571,6 +3634,13 @@ impl Compiler {
         match operand {
             Expr::Ident(n) if self.is_addr_cell(n) => {
                 self.emit_get_raw(n, 0);
+                if self
+                    .decl_types
+                    .get(n)
+                    .is_some_and(|t| self.cur_tparams.contains(t))
+                {
+                    self.b.emit(Op::CallBuiltin(host::GPTR_TO_VAR, 1), 0);
+                }
                 Ok(true)
             }
             Expr::Selector { recv, field }
@@ -3650,8 +3720,11 @@ impl Compiler {
     /// value is `nil` or the handle of its dynamic value, so a pointer to the
     /// variable cannot be that handle — `*errp = err` through `&err` must
     /// rebind the variable, not overwrite the error it held.
+    ///
+    /// A variable of a type parameter's type has one too, as it may be any of
+    /// these at run time.
     fn is_addr_cell_ty(&self, ty: &str) -> bool {
-        self.is_scalar_ty(ty) || self.is_ref_word_ty(ty)
+        self.is_scalar_ty(ty) || self.is_ref_word_ty(ty) || self.cur_tparams.iter().any(|t| t == ty)
     }
 
     /// Whether a variable of type `ty` holds one handle that assignment
@@ -4399,8 +4472,13 @@ impl Compiler {
                     ));
                 };
                 match func.as_ref() {
-                    // `go f(args)` — a top-level function.
-                    Expr::Ident(name) if self.funcs.contains_key(name) => {
+                    // `go f(args)` — a top-level function. A generic one takes
+                    // its type arguments at the call, so it is called by the
+                    // snapshot closure below.
+                    Expr::Ident(name)
+                        if self.funcs.contains_key(name)
+                            && !self.generic_fns.contains_key(name) =>
+                    {
                         let sig = &self.funcs[name];
                         let (ptys, var) = (sig.param_tys.clone(), sig.variadic);
                         let argc =
@@ -4950,7 +5028,12 @@ impl Compiler {
             return false;
         }
         self.emit_get(tag_tmp, line);
-        let composite = is_composite_ty(&tag);
+        // So does an erased generic type's name, which stands for all of its
+        // instances.
+        let composite = is_composite_ty(&tag)
+            || self
+                .struct_tparams
+                .contains_key(tag.trim_start_matches('*'));
         let c = self.b.add_constant(Value::str(tag));
         self.b.emit(Op::LoadConst(c), line);
         // An unboxed slice, map or func says only its kind, which is all the
@@ -6076,7 +6159,11 @@ impl Compiler {
     fn underlying(&self, ty: &str) -> String {
         match self.defined_types.get(ty) {
             Some(base) if base != ty => self.underlying(base),
-            _ => ty.to_string(),
+            // `M ~map[K]V` is written out as that map.
+            _ => match self.cur_cores.iter().find(|(param, _)| param == ty) {
+                Some((_, core)) => core.clone(),
+                None => ty.to_string(),
+            },
         }
     }
 
@@ -6254,11 +6341,10 @@ impl Compiler {
                             self.b.emit(Op::CallBuiltin(host::GPTR_TO, 1), 0);
                         }
                     }
-                } else if matches!(op, UnOp::Neg) && matches!(**rhs, Expr::Float(f, _) if f == 0.0)
-                {
-                    // Go's untyped constants have no signed zero, so the constant
-                    // `-0.0` is exactly `0` and prints as `0`, not `-0`. Negating
-                    // at run time would produce IEEE −0.0.
+                } else if matches!(op, UnOp::Neg) && is_zero_float_const(rhs) {
+                    // Go's constants have no signed zero, so the constant `-0.0`
+                    // is exactly `0` and prints as `0`, not `-0`. Negating at run
+                    // time would produce IEEE −0.0.
                     self.b.emit(Op::LoadFloat(0.0), 0);
                 } else {
                     self.expr(rhs)?;
@@ -6326,7 +6412,15 @@ impl Compiler {
                     None => {
                         let c = self.b.add_constant(Value::str(self.runtime_tag(ty)));
                         self.b.emit(Op::LoadConst(c), 0);
-                        self.b.emit(Op::CallBuiltin(host::GASSERT, 2), 0);
+                        // The interface the value is asserted out of, which a
+                        // failure names.
+                        let from = match self.type_name(expr) {
+                            t if self.is_iface_ty(&t) => iface_display(&t),
+                            _ => "interface {}".to_string(),
+                        };
+                        let c = self.b.add_constant(Value::str(from));
+                        self.b.emit(Op::LoadConst(c), 0);
+                        self.b.emit(Op::CallBuiltin(host::GASSERT, 3), 0);
                     }
                 }
                 self.emit_panic_check(0);
@@ -9217,67 +9311,33 @@ impl Compiler {
             if let Expr::Ident(pkg) = recv.as_ref() {
                 // `fmt.*` print family.
                 if pkg == "fmt" {
-                    // `fmt.Errorf(f, args...)` builds a real error value whose
-                    // message is `fmt.Sprintf(f, args...)`. Which value depends on
-                    // how many operands the format binds to `%w`, exactly as Go's
-                    // `fmt.Errorf` does: none gives a plain `errors.New`-shaped
-                    // error, one a `*wrapError` (`Unwrap() error`), more a
-                    // `*wrapErrors` (`Unwrap() []error`). The linker synthesizes
-                    // all three types when Errorf is used.
+                    // `fmt.Errorf` is Go source (`goroot/fmt_errors.go`), which
+                    // reads the format for `%w` at run time. A literal format
+                    // without one builds its `errors.New`-shaped error here.
                     if field == "Errorf" {
+                        let plain = !spread
+                            && matches!(args.first(), Some(Expr::Str(f))
+                                if !operand_verbs(f).iter().any(|(_, v)| matches!(v, 'w' | '[')));
+                        if !plain {
+                            let errorf = Expr::Ident("fmt.errorf".to_string());
+                            return self.call(&errorf, args, spread, line);
+                        }
                         let msg = Expr::Call {
                             func: Box::new(Expr::Selector {
                                 recv: Box::new(Expr::Ident("fmt".to_string())),
                                 field: "Sprintf".to_string(),
                             }),
                             args: args.to_vec(),
-                            // `fmt.Errorf(f, a...)` spreads into the message the
-                            // same way `Printf` does — the synthesized `Sprintf`
-                            // has to carry the flag or the slice formats as one
-                            // operand.
                             spread,
                             line,
                         };
-                        let wrapped: Vec<Expr> = match args.first() {
-                            Some(Expr::Str(f)) => wrap_operands(f)
-                                .into_iter()
-                                .filter_map(|i| args.get(i + 1).cloned())
-                                .collect(),
-                            // A non-literal format cannot be scanned for `%w`, so
-                            // the result wraps nothing (Go would decide at run
-                            // time).
-                            _ => Vec::new(),
-                        };
-                        let mut fields = vec![(Some("s".to_string()), msg)];
-                        let type_name = match wrapped.len() {
-                            0 => "$errorString",
-                            1 => {
-                                fields.push((
-                                    Some("err".to_string()),
-                                    wrapped.into_iter().next().expect("one wrapped error"),
-                                ));
-                                "$wrapError"
-                            }
-                            _ => {
-                                fields.push((
-                                    Some("errs".to_string()),
-                                    Expr::SliceLit {
-                                        elem_ty: "error".to_string(),
-                                        elems: wrapped,
-                                        array_len: None,
-                                    },
-                                ));
-                                "$wrapErrors"
-                            }
-                        };
-                        let addr = Expr::Unary {
+                        return self.expr(&Expr::Unary {
                             op: UnOp::Addr,
                             rhs: Box::new(Expr::StructLit {
-                                type_name: type_name.to_string(),
-                                fields,
+                                type_name: "$errorString".to_string(),
+                                fields: vec![(Some("s".to_string()), msg)],
                             }),
-                        };
-                        return self.expr(&addr);
+                        });
                     }
                     // `fmt.Fprint*(w, …)` is `w.Write([]byte(fmt.Sprint*(…)))`
                     // and nothing else. Both halves already exist — the
@@ -9377,7 +9437,7 @@ impl Compiler {
                     // each carry their own.
                     let last = args.len().saturating_sub(1);
                     // Go's `fmt` consults `String()` / `Error()` only under the
-                    // verbs that print text — `%v %s %q %x %X` and `Errorf`'s `%w`, not `%#v` —
+                    // verbs that print text — `%v %s %q %x %X`, not `%#v` —
                     // so `%d` of a `Stringer` enum prints its number. A literal
                     // format says which verb each operand gets; anything else
                     // (a computed format, an explicit `%[n]` index, `Print*`)
@@ -9409,7 +9469,7 @@ impl Compiler {
                         let calls_methods = match (&verbs, n) {
                             (Some(_), 0) => false,
                             (Some(vs), n) => vs.get(n - 1).is_none_or(|(sharp, v)| {
-                                !sharp && matches!(v, 'v' | 's' | 'q' | 'x' | 'X' | 'w')
+                                !sharp && matches!(v, 'v' | 's' | 'q' | 'x' | 'X')
                             }),
                             (None, _) => true,
                         };
@@ -9837,7 +9897,7 @@ impl Compiler {
             }
             // The vendored `errors` package's one host intrinsic: the runtime type
             // tag a type switch dispatches on, which `asTag` compares against.
-            // The `os`, `syscall` and `fmt` host intrinsics: the file syscalls
+            // The `os`, `syscall`, `sync` and `fmt` host intrinsics: the file syscalls
             // behind `*os.File`, `os.Remove` and `syscall.Errno`, and the two
             // `reflect` calls `fmt`'s scanner makes, which no Go source here
             // can express.
@@ -10254,12 +10314,28 @@ fn base_type(ty: &str) -> String {
     ty.trim_start_matches('*').to_string()
 }
 
+/// Whether `e` is a floating-point constant zero written out: `0.0`,
+/// `float32(0)`, `-float64(0)`.
+fn is_zero_float_const(e: &Expr) -> bool {
+    let float = |f: &Expr| matches!(f, Expr::Ident(n) if n == "float32" || n == "float64");
+    match e {
+        Expr::Float(f, _) => *f == 0.0,
+        Expr::Unary { op: UnOp::Neg, rhs } => is_zero_float_const(rhs),
+        Expr::Call { func, args, .. } if float(func) => {
+            matches!(args.as_slice(), [a] if matches!(a, Expr::Int(0)) || is_zero_float_const(a))
+        }
+        _ => false,
+    }
+}
+
 /// How Go names an interface type in an `interface conversion` panic: a
 /// program-declared one is package-qualified (`main.St`), the predeclared
 /// `error` is not, and an anonymous one is spelled out by its method set.
 fn iface_display(ty: &str) -> String {
     let name = base_type(ty);
-    if name == "error" || name.starts_with("interface{") {
+    if name == "any" || name == "interface{}" {
+        "interface {}".to_string()
+    } else if name == "error" || name.starts_with("interface{") {
         name
     } else {
         host::package_qualified(&name)
@@ -10454,21 +10530,6 @@ fn rational_to_f64(num: i128, den: i128) -> Option<f64> {
 /// pkg.Fn(...)` needn't snapshot the callee).
 fn is_package(name: &str) -> bool {
     matches!(name, "fmt" | "strings" | "strconv" | "math" | "sort" | "os")
-}
-
-/// The operand indices (0-based among `fmt.Errorf`'s arguments after the format)
-/// that a literal `format` binds to a `%w` verb — what Go's `fmt.Errorf` records
-/// as the errors it wraps.
-///
-/// Walks the same shape `fmt` does: `%`, flags, width, `.` precision, verb. `%%`
-/// consumes no operand; a `*` width or precision consumes one of its own.
-fn wrap_operands(format: &str) -> Vec<usize> {
-    operand_verbs(format)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (_, v))| *v == 'w')
-        .map(|(i, _)| i)
-        .collect()
 }
 
 /// The verb a literal `format` applies to each operand, in operand order, with

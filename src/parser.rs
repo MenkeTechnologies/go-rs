@@ -22,7 +22,17 @@ enum TypeDecl {
 
 /// Parse Go source into a [`Program`].
 pub fn parse(src: &str) -> Result<Program, String> {
-    let (tokens, alias_targets) = resolve_type_aliases(lex(src)?);
+    let (mut tokens, alias_targets) = resolve_type_aliases(lex(src)?);
+    // A package's own generic declarations stay erased: the linker renames
+    // types by package, and the instances are the program's.
+    let mut raw = Vec::new();
+    if declares_main(&tokens) {
+        let (scoped, mut local) = crate::instances::scope_local_types(tokens);
+        let (written, mut concrete) = crate::instances::instantiate(scoped);
+        tokens = written;
+        raw.append(&mut local);
+        raw.append(&mut concrete);
+    }
     let mut p = Parser::new(tokens);
     p.alias_targets = alias_targets;
     // Integer constants first: a defined type's base can be an array sized by
@@ -36,7 +46,19 @@ pub fn parse(src: &str) -> Result<Program, String> {
     // declaration, and `Name{…}` only parses as a composite literal if the base
     // is one, so the names have to be known before the program is walked.
     p.scan_defined_types();
+    p.instances = raw
+        .iter()
+        .filter_map(|r| r.spelled(|arg| p.type_text(arg)))
+        .collect();
     p.program()
+}
+
+/// Whether the file is `package main`.
+fn declares_main(tokens: &[Token]) -> bool {
+    let first = tokens.iter().position(|t| t.kind == Tok::Package);
+    first.is_some_and(
+        |i| matches!(tokens.get(i + 1).map(|t| &t.kind), Some(Tok::Ident(n)) if n == "main"),
+    )
 }
 
 impl Parser {
@@ -76,7 +98,21 @@ impl Parser {
             imported: Vec::new(),
             check_returns: false,
             alias_targets: Vec::new(),
+            instances: Vec::new(),
+            keep_targs: false,
         }
+    }
+
+    /// The written type `tokens` spell, read by the type grammar.
+    fn type_text(&self, tokens: &[Token]) -> Option<String> {
+        let mut tokens = tokens.to_vec();
+        tokens.push(Token {
+            kind: Tok::Eof,
+            line: 0,
+        });
+        let mut p = Parser::new(tokens);
+        p.int_consts.clone_from(&self.int_consts);
+        p.type_name().ok()
     }
 }
 
@@ -85,6 +121,10 @@ struct Parser {
     /// removed from [`Self::tokens`] with their declarations, but an import
     /// they name is used.
     alias_targets: Vec<Token>,
+    /// [`Program::instances`].
+    instances: Vec<Instance>,
+    /// Whether a type is read with its type arguments rather than erased.
+    keep_targs: bool,
     tokens: Vec<Token>,
     pos: usize,
     /// Names declared as `type T struct` — enables `T{…}` composite literals.
@@ -167,7 +207,7 @@ fn iface_name(methods: &mut Vec<String>) -> String {
 ///
 /// The pre-scans need both forms, and a group's later specs are not preceded by
 /// the `type` keyword, so they cannot be found by looking for one.
-fn type_spec_positions(tokens: &[Token]) -> Vec<usize> {
+pub(crate) fn type_spec_positions(tokens: &[Token]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -292,7 +332,7 @@ fn resolve_type_aliases(mut tokens: Vec<Token>) -> (Vec<Token>, Vec<Token>) {
 /// length is an expression (`[3]`, `[N]`, `[N*2]`, `[len(x)]`), and a slice
 /// has nothing between the brackets. `[P *C]` reads either way, and the spec
 /// resolves it as an array length, which this does too.
-fn bracket_opens_type_params(tokens: &[Token], j: usize) -> bool {
+pub(crate) fn bracket_opens_type_params(tokens: &[Token], j: usize) -> bool {
     let kind = |i: usize| tokens.get(i).map(|t| &t.kind);
     matches!(kind(j), Some(Tok::LBracket))
         && matches!(kind(j + 1), Some(Tok::Ident(_)))
@@ -678,6 +718,7 @@ impl Parser {
             funcs,
             defined,
             untyped_consts: std::mem::take(&mut self.untyped_consts),
+            instances: std::mem::take(&mut self.instances),
         })
     }
 
@@ -1009,7 +1050,7 @@ impl Parser {
             // Its field name is the type's own name (the last component of a
             // qualified one), which is what promotion later reads through.
             if let Some(ty) = self.embedded_field()? {
-                let bare = ty.trim_start_matches('*');
+                let bare = instance_base(ty.trim_start_matches('*'));
                 let name = bare.rsplit('.').next().unwrap_or(bare).to_string();
                 embedded.push(name.clone());
                 fields.push(Param { name, ty });
@@ -1273,6 +1314,13 @@ impl Parser {
         } else {
             own_params
         };
+        let inference = match receiver.is_none() && !type_params.is_empty() {
+            true => Inference {
+                params: self.written_params(),
+                cores: cores.clone().into_iter().collect(),
+            },
+            false => Inference::default(),
+        };
         let outer = std::mem::replace(&mut self.type_param_cores, cores);
         self.type_params.clone_from(&type_params);
         let rest = self.func_rest();
@@ -1294,8 +1342,23 @@ impl Parser {
             body: body.unwrap_or_default(),
             line,
             type_params,
+            inference,
         };
         Ok((func, has_body))
+    }
+
+    /// The types of the parameter list at the current position, which is left
+    /// unconsumed, with the type arguments they are written with.
+    fn written_params(&mut self) -> Vec<String> {
+        let save = self.pos;
+        self.keep_targs = true;
+        let params = match self.eat(&Tok::LParen) {
+            true => self.params().map(|(params, _)| params).unwrap_or_default(),
+            false => Vec::new(),
+        };
+        self.keep_targs = false;
+        self.pos = save;
+        params.into_iter().map(|p| p.ty).collect()
     }
 
     /// A function declaration after its name and type parameters: the
@@ -1668,6 +1731,16 @@ impl Parser {
                 // of `Stack[int]` / `Pair[K, V]` is what go-rs types against.
                 // Nothing else in a type can put a `[` after a name.
                 if matches!(self.peek(), Tok::LBracket) {
+                    // An iterator type is its underlying `func(yield func(V) bool)`:
+                    // the type arguments are what a call infers from.
+                    if matches!(name.as_str(), "iter.Seq" | "iter.Seq2") {
+                        let yielded =
+                            func_type_spelling(&self.type_args()?, false, &["bool".into()]);
+                        return Ok(func_type_spelling(&[yielded], false, &[]));
+                    }
+                    if self.keep_targs {
+                        return Ok(format!("{name}[{}]", self.type_args()?.join(",")));
+                    }
                     self.skip_type_brackets()?;
                 }
                 Ok(name)

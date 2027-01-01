@@ -112,6 +112,7 @@ pub const GPANIC_CHAIN_RENDER: u16 = 1028;
 /// their qualified name: each lowers to a [`fusevm::Op::CallBuiltin`] of its
 /// arguments, in order.
 pub const FILE_INTRINSICS: &[(&str, u16, u8)] = &[
+    ("sync.fatal", GFATAL, 1),
     ("os.writeFd", GWRITE_FD, 2),
     ("os.readFd", GREAD_FD, 2),
     ("os.openFd", GOPEN_FD, 3),
@@ -520,6 +521,14 @@ pub const GMAP_SHOWN: u16 = 943;
 /// per method-bearing type in the program prologue, and only when the program
 /// tests a value against an interface's method set.
 pub const GREG_METHODS: u16 = 952;
+/// `[name, base, targ…]` → record a [`crate::ast::Instance`]: what Go calls the
+/// type the program names `name`.
+pub const GREG_INSTANCE: u16 = 1047;
+/// `[cell]` → `&x` for a variable `x` of a type parameter's type, which lives in
+/// `cell`: the cell, unless it holds a struct, whose pointer is [`GPTR_TO`]'s.
+pub const GPTR_TO_VAR: u16 = 1048;
+/// `[message]` → end the program with Go's unrecoverable `fatal error: `.
+pub const GFATAL: u16 = 1049;
 /// `[value, "m1,m2,…"]` → `Bool`: whether the value's dynamic type implements
 /// every named method — Go's interface satisfaction, which is what a type
 /// assertion or type-switch case against an interface type tests.
@@ -730,6 +739,8 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(GFDIV, b_fdiv);
     vm.register_builtin(GPTR_MARK, b_ptr_mark);
     vm.register_builtin(GPTR_TO, b_ptr_to);
+    vm.register_builtin(GPTR_TO_VAR, b_ptr_to_var);
+    vm.register_builtin(GFATAL, b_fatal);
     vm.register_builtin(GDEREF_SET, b_deref_set);
     vm.register_builtin(GNIL_OF, b_nil_of);
     vm.register_builtin(GF32_BOX, b_f32_box);
@@ -737,6 +748,7 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(GU64_BOX, b_u64_box);
     vm.register_builtin(GU64_ARITH, b_u64_arith);
     vm.register_builtin(GREG_METHODS, b_reg_methods);
+    vm.register_builtin(GREG_INSTANCE, b_reg_instance);
     vm.register_builtin(GIFACE_OK, b_iface_ok);
     vm.register_builtin(GASSERT_IFACE, b_assert_iface);
     vm.register_builtin(GCLEAR, b_clear);
@@ -791,6 +803,81 @@ thread_local! {
     /// interface tests read it to decide satisfaction.
     static METHOD_SETS: RefCell<std::collections::HashMap<String, Vec<String>>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+/// The program's [`crate::ast::Instance`]s, by name and by what they are of.
+#[derive(Default)]
+struct Instances {
+    by_name: HashMap<String, (String, std::rc::Rc<[String]>)>,
+    by_args: HashMap<(String, std::rc::Rc<[String]>), String>,
+}
+
+thread_local! {
+    static INSTANCES: RefCell<Instances> = RefCell::default();
+}
+
+/// Record that the program's type `name` is `base[targs]`; the compiler spells
+/// types too, so it records them as well as the program it emits.
+pub(crate) fn register_instance(name: String, base: String, targs: std::rc::Rc<[String]>) {
+    INSTANCES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.by_args
+            .insert((base.clone(), targs.clone()), name.clone());
+        t.by_name.insert(name, (base, targs));
+    });
+}
+
+/// Forget the previous program's instances.
+pub(crate) fn clear_instances() {
+    INSTANCES.take();
+}
+
+/// The base and type arguments of the instance `name`.
+pub(crate) fn instance_parts(name: &str) -> Option<(String, std::rc::Rc<[String]>)> {
+    if !name.contains(crate::ast::INSTANCE_MARK) {
+        return None;
+    }
+    INSTANCES.with(|t| t.borrow().by_name.get(name).cloned())
+}
+
+/// [`GREG_INSTANCE`].
+fn b_reg_instance(vm: &mut VM, argc: u8) -> Value {
+    let mut args = pop_args(vm, argc).into_iter().map(|a| go_str(&a));
+    let (name, base) = (
+        args.next().unwrap_or_default(),
+        args.next().unwrap_or_default(),
+    );
+    register_instance(name, base, args.collect());
+    Value::Undef
+}
+
+/// A diagnostic with every instance named as Go names it.
+pub(crate) fn show_instances(msg: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(start) = rest.find(word) {
+        out.push_str(&rest[..start]);
+        let len = rest[start..]
+            .find(|c| !word(c))
+            .unwrap_or(rest.len() - start);
+        let name = &rest[start..start + len];
+        match instance_parts(name) {
+            Some((base, targs)) => out.push_str(&instance_text(&base, &targs, show_instances)),
+            None => out.push_str(name),
+        }
+        rest = &rest[start + len..];
+    }
+    out + rest
+}
+
+/// `base[targ,…]`, or `base` alone without type arguments.
+fn instance_text(base: &str, targs: &[String], spell: impl Fn(&str) -> String) -> String {
+    if targs.is_empty() {
+        return base.to_string();
+    }
+    let args: Vec<String> = targs.iter().map(|a| spell(a)).collect();
+    format!("{base}[{}]", args.join(","))
 }
 
 /// `[typeName, "m1,m2,…"]` — record a concrete type's method set.
@@ -862,9 +949,10 @@ fn b_assert_iface(vm: &mut VM, argc: u8) -> Value {
     }
 }
 
-/// `[value, "tag"]` → a single-result type assertion. Returns the value when its
-/// runtime type matches; otherwise a recoverable panic. `tag` empty (an
-/// interface type like `any`) always matches.
+/// `[value, "tag", "interface"]` → a single-result type assertion. Returns the
+/// value when its runtime type matches; otherwise a recoverable panic naming the
+/// interface type it was asserted out of. `tag` empty (an interface type like
+/// `any`) always matches.
 fn b_assert(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
     let v = args.first().cloned().unwrap_or(Value::Undef);
@@ -878,9 +966,15 @@ fn b_assert(vm: &mut VM, argc: u8) -> Value {
     } else {
         // Not a `runtime error: ` message: Go's `TypeAssertionError` text starts
         // at `interface conversion`.
+        let from = args.get(2).map(go_str).unwrap_or_default();
+        let got = match v {
+            Value::Undef => "nil".to_string(),
+            _ => go_type_name(&v),
+        };
+        let want = go_type_spelling(&want);
         plain_panic(
             vm,
-            format!("interface conversion: interface {{}} is {got}, not {want}"),
+            format!("interface conversion: {from} is {got}, not {want}"),
         );
         Value::Undef
     }
@@ -921,6 +1015,8 @@ fn type_tag_of(v: &Value) -> String {
 /// Whether a runtime tag names the written type `want` ([`GTAG_IS`]).
 fn tag_is(tag: &str, want: &str) -> bool {
     tag == want
+        // In an erased body `*Node[T]` is written `*Node`, whatever `T` is.
+        || (!want.contains(crate::ast::INSTANCE_MARK) && crate::ast::instance_base(tag) == want)
         || match tag {
             "[]" => want.starts_with('['),
             "map" => want.starts_with("map["),
@@ -3919,7 +4015,7 @@ fn deref_in(heap: &[HostObj], mut id: u32) -> u32 {
 /// `regexp/syntax.Inst`, `Base` for `Base[int]`.
 fn embedded_field_name(type_name: &str) -> &str {
     let bare = type_name.split('[').next().unwrap_or(type_name);
-    bare.rsplit('.').next().unwrap_or(bare)
+    crate::ast::instance_base(bare.rsplit('.').next().unwrap_or(bare))
 }
 
 /// Find the struct that declares `name` through `root`'s embedded fields, and
@@ -4479,6 +4575,27 @@ fn b_sys_const(vm: &mut VM, argc: u8) -> Value {
     Value::Int(v as i64)
 }
 
+/// [`GPTR_TO_VAR`].
+fn b_ptr_to_var(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let cell = args.into_iter().next().unwrap_or(Value::Undef);
+    let held = match cell {
+        Value::Obj(id) => scalar_ref_get(id),
+        _ => None,
+    };
+    match held {
+        Some(Value::Obj(id)) if ptr_identity(&Value::Obj(id)).is_none() && is_struct(id) => {
+            Value::Obj(heap_alloc(HostObj::Ptr { target: id }))
+        }
+        _ => cell,
+    }
+}
+
+/// Whether heap object `id` is a struct.
+fn is_struct(id: u32) -> bool {
+    HEAP.with(|h| matches!(h.borrow().get(id as usize), Some(HostObj::Struct { .. })))
+}
+
 fn b_ptr_to(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
     let v = args.first().cloned().unwrap_or(Value::Undef);
@@ -4747,10 +4864,35 @@ fn b_struct_targs(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
     let v = args.first().cloned().unwrap_or(Value::Undef);
     if let Value::Obj(id) = v {
-        let targs = args[1..].iter().map(go_str).collect();
-        STRUCT_TARGS.with(|t| t.borrow_mut().insert(follow(id), targs));
+        let id = follow(id);
+        let targs: std::rc::Rc<[String]> = args[1..].iter().map(go_str).collect();
+        // A literal of an erased body is of the same type as one written with
+        // the arguments it runs with.
+        HEAP.with(|h| {
+            if let Some(HostObj::Struct { type_name, .. }) = h.borrow_mut().get_mut(id as usize) {
+                let key = (type_name.to_string(), targs.clone());
+                if let Some(name) = INSTANCES.with(|t| t.borrow().by_args.get(&key).cloned()) {
+                    *type_name = name;
+                }
+            }
+        });
+        STRUCT_TARGS.with(|t| t.borrow_mut().insert(id, targs));
     }
     v
+}
+
+/// The type arguments of the struct `id`: those recorded with it, else those
+/// its type is an instance with.
+fn struct_targs(id: u32) -> Option<std::rc::Rc<[String]>> {
+    let id = follow(id);
+    if let Some(targs) = STRUCT_TARGS.with(|t| t.borrow().get(&id).cloned()) {
+        return Some(targs);
+    }
+    HEAP.with(|h| match h.borrow().get(id as usize) {
+        Some(HostObj::Struct { type_name, .. }) => instance_parts(type_name),
+        _ => None,
+    })
+    .map(|(_, targs)| targs)
 }
 
 /// [`GRECV_TARG`].
@@ -4758,10 +4900,7 @@ fn b_recv_targ(vm: &mut VM, argc: u8) -> Value {
     let args = pop_args(vm, argc);
     let i = args.get(1).map_or(0, Value::to_int) as usize;
     let name = match args.first() {
-        Some(Value::Obj(id)) => STRUCT_TARGS.with(|t| {
-            let t = t.borrow();
-            t.get(&follow(*id)).and_then(|a| a.get(i).cloned())
-        }),
+        Some(Value::Obj(id)) => struct_targs(*id).and_then(|a| a.get(i).cloned()),
         _ => None,
     };
     Value::str(name.unwrap_or_default())
@@ -4820,6 +4959,14 @@ fn plain_panic(vm: &mut VM, full: String) {
         // no further ops run (stdout is flushed before the message).
         crate::stdio::exit(vm, 2, format!("panic: {full}\n"));
     }
+}
+
+/// [`GFATAL`].
+fn b_fatal(vm: &mut VM, argc: u8) -> Value {
+    let args = pop_args(vm, argc);
+    let msg = args.first().map(go_str).unwrap_or_default();
+    crate::stdio::exit(vm, 2, format!("fatal error: {msg}\n"));
+    Value::Undef
 }
 
 /// The message of a value [`runtime_error_value`] built, or `None`.
@@ -5230,6 +5377,9 @@ fn obj_type_name(id: u32) -> String {
 /// lists its arguments (`main.Pair[string,int]`).
 fn struct_type_text(id: u32, type_name: &str) -> String {
     let name = package_qualified(type_name);
+    if type_name.contains(crate::ast::INSTANCE_MARK) {
+        return name;
+    }
     STRUCT_TARGS.with(|t| match t.borrow().get(&id) {
         Some(targs) if targs.iter().all(|a| !a.is_empty()) => {
             let args: Vec<String> = targs.iter().map(|a| go_type_spelling(a)).collect();
@@ -5260,14 +5410,12 @@ pub(crate) fn package_qualified(name: &str) -> String {
     if name.starts_with("struct{") {
         return anon_struct_spelling(name);
     }
-    // The error types the linker synthesizes for `fmt.Errorf` and the host's
-    // `errors.New`-shaped values are Go's `errors.errorString` and
-    // `fmt.wrapError(s)` (`pkg::add_errorf_type`).
-    match name {
-        "$errorString" => return "errors.errorString".to_string(),
-        "$wrapError" => return "fmt.wrapError".to_string(),
-        "$wrapErrors" => return "fmt.wrapErrors".to_string(),
-        _ => {}
+    // What `errors.New` returns, built by the host and the compiler.
+    if name == "$errorString" {
+        return "errors.errorString".to_string();
+    }
+    if let Some((base, targs)) = instance_parts(name) {
+        return instance_text(&package_qualified(&base), &targs, go_type_spelling);
     }
     match name.rsplit_once('.') {
         Some((path, ty)) => format!("{}.{ty}", path.rsplit('/').next().unwrap_or(path)),
@@ -7202,7 +7350,7 @@ fn sprintf(args: &[Value]) -> String {
         };
         next += 1;
         let shown = shown_parts(v).map(|(text, operand)| {
-            match !spec.sharp && matches!(verb, 'v' | 'w' | 's' | 'q' | 'x' | 'X') {
+            match !spec.sharp && matches!(verb, 'v' | 's' | 'q' | 'x' | 'X') {
                 true => text,
                 false => operand,
             }
@@ -7212,14 +7360,7 @@ fn sprintf(args: &[Value]) -> String {
         match verb {
             // `%T` is the operand's type, not its value.
             'T' => out.push_str(&pad_text(&go_type_name(v), &spec)),
-            // `%w` renders exactly as `%v`. It is only *meaningful* to
-            // `fmt.Errorf`, which is where the wrapping happens — the compiler
-            // lowers `Errorf` to this `Sprintf` and reads `%w` off the format
-            // separately to pick the error type — so here it is the operand's
-            // text. (Go's `Printf` rejects it as `%!w(…)`; go-rs has one format
-            // path, and keeping `Errorf` correct is worth more than rejecting a
-            // verb nobody writes outside it. See BUGS.md.)
-            'v' | 'w' => out.push_str(&render_v(v, &spec)),
+            'v' => out.push_str(&render_v(v, &spec)),
             _ if is_verb(verb) => out.push_str(&render_verb(v, verb, &spec, 0)),
             // Not a verb at all. Go names the offender and shows the operand
             // rendered as `%v` under the same flags: `%5.2z` of `3` is

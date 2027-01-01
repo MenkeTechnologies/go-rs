@@ -7,49 +7,76 @@
 //
 // This is not a port of the standard library's implementation. Go's `sync` is
 // built on `sync/atomic`, `unsafe`, and the runtime's `semacquire` — none of
-// which exist here, and none of which it needs to: fusevm's goroutines are
-// cooperative green threads on one OS thread that yield only at channel
-// operations, so no two goroutines ever execute concurrently and a critical
-// section containing no channel operation cannot be preempted at all. What is
-// left to implement is the part that is still observable: a goroutine must be
-// able to *park* until another goroutine makes progress. That is what the
-// package-level `parked` channel below is for.
+// which exist here. fusevm's goroutines are cooperative green threads on one OS
+// thread that yield only at channel operations, so no two goroutines execute at
+// the same time and a section without a channel operation is never preempted.
+// What is left is parking: a goroutine that has to wait joins the primitive's
+// queue and sleeps on a channel of its own ([waiters]), and whoever lets it go
+// takes it off the queue and hands it what it waited for. The next goroutine
+// woken is the one that waited longest, as in the runtime's semaphores.
 //
-// The types therefore keep the standard contract — the zero value is ready to
-// use, and a Mutex/WaitGroup must not be copied after first use — while their
-// internals are the smallest thing that satisfies it on this scheduler.
+// The types keep the standard contract: the zero value is ready to use, and
+// none may be copied after first use.
 package sync
 
-// parked is the one place a goroutine sleeps. It is created at package
-// initialization, before any goroutine exists, so it is never nil and never
-// racy to create; a lazily-made channel would be, because `make(chan …)` is
-// itself a yield point and another goroutine can run inside it.
-//
-// A token is a hint that something changed, not ownership of anything: every
-// sleeper re-checks its own condition after waking, so a token consumed by the
-// "wrong" waiter only costs an extra loop. `wake` never blocks, so a token with
-// no sleeper to take it is simply dropped — a sleeper can only be sleeping when
-// the buffer is empty, so the send that matters always lands.
-var parked = make(chan int, 1)
+// waiters is a queue of sleeping goroutines. Making a channel yields, so each
+// primitive makes the sleeper's before the last check of its own state and
+// queues it with [waiters.sleep], which does not yield in between.
+type waiters struct {
+	queue []chan int
+}
 
-func wake() {
-	select {
-	case parked <- 1:
-	default:
+func (w *waiters) sleep(c chan int) {
+	w.queue = append(w.queue, c)
+	<-c
+}
+
+// wake lets the longest sleeper go and reports whether there was one.
+func (w *waiters) wake() bool {
+	if len(w.queue) == 0 {
+		return false
 	}
+	c := w.queue[0]
+	w.queue = w.queue[1:]
+	c <- 1
+	return true
+}
+
+// wakeAll lets every goroutine asleep now go.
+func (w *waiters) wakeAll() {
+	queue := w.queue
+	w.queue = nil
+	for _, c := range queue {
+		c <- 1
+	}
+}
+
+// fatal ends the program with msg; no deferred call runs and no recover stops
+// it. It is a host intrinsic, not declared here.
+
+// A Locker represents an object that can be locked and unlocked.
+type Locker interface {
+	Lock()
+	Unlock()
 }
 
 // A Mutex is a mutual exclusion lock.
 // The zero value for a Mutex is an unlocked mutex.
 type Mutex struct {
-	locked bool
+	locked  bool
+	waiting waiters
 }
 
 // Lock locks m. If the lock is already in use, the calling goroutine blocks
 // until the mutex is available.
 func (m *Mutex) Lock() {
-	for m.locked {
-		<-parked
+	if m.locked {
+		c := make(chan int, 1)
+		if m.locked {
+			// Unlock hands the lock over still locked.
+			m.waiting.sleep(c)
+			return
+		}
 	}
 	m.locked = true
 }
@@ -66,44 +93,160 @@ func (m *Mutex) TryLock() bool {
 // Unlock unlocks m. It is a run-time error if m is not locked on entry to
 // Unlock.
 func (m *Mutex) Unlock() {
-	m.locked = false
-	wake()
+	if !m.locked {
+		fatal("sync: unlock of unlocked mutex")
+	}
+	if len(m.waiting.queue) == 0 {
+		m.locked = false
+		return
+	}
+	m.waiting.wake()
 }
 
 // An RWMutex is a reader/writer mutual exclusion lock. The lock can be held by
 // an arbitrary number of readers or a single writer. The zero value for an
 // RWMutex is an unlocked mutex.
+//
+// If any goroutine calls Lock while the lock is already held by one or more
+// readers, concurrent calls to RLock will block until the writer has acquired
+// (and released) the lock, to ensure that the lock eventually becomes available
+// to the writer.
 type RWMutex struct {
-	readers int
-	writing bool
+	readers        int
+	writing        bool
+	waitingReaders waiters
+	waitingWriters waiters
+}
+
+func (rw *RWMutex) closedToReaders() bool {
+	return rw.writing || len(rw.waitingWriters.queue) > 0
 }
 
 // RLock locks rw for reading.
 func (rw *RWMutex) RLock() {
-	for rw.writing {
-		<-parked
+	if rw.closedToReaders() {
+		c := make(chan int, 1)
+		if rw.closedToReaders() {
+			// The writer's Unlock counts the readers it lets in.
+			rw.waitingReaders.sleep(c)
+			return
+		}
 	}
 	rw.readers++
 }
 
-// RUnlock undoes a single RLock call.
+// TryRLock tries to lock rw for reading and reports whether it succeeded.
+func (rw *RWMutex) TryRLock() bool {
+	if rw.closedToReaders() {
+		return false
+	}
+	rw.readers++
+	return true
+}
+
+// RUnlock undoes a single RLock call; it does not affect other simultaneous
+// readers. It is a run-time error if rw is not locked for reading on entry to
+// RUnlock.
 func (rw *RWMutex) RUnlock() {
+	if rw.readers == 0 {
+		fatal("sync: RUnlock of unlocked RWMutex")
+	}
 	rw.readers--
-	wake()
+	if rw.readers == 0 && len(rw.waitingWriters.queue) > 0 {
+		rw.writing = true
+		rw.waitingWriters.wake()
+	}
 }
 
 // Lock locks rw for writing.
 func (rw *RWMutex) Lock() {
-	for rw.writing || rw.readers > 0 {
-		<-parked
+	if rw.writing || rw.readers > 0 {
+		c := make(chan int, 1)
+		if rw.writing || rw.readers > 0 {
+			rw.waitingWriters.sleep(c)
+			return
+		}
 	}
 	rw.writing = true
 }
 
-// Unlock unlocks rw for writing.
+// TryLock tries to lock rw for writing and reports whether it succeeded.
+func (rw *RWMutex) TryLock() bool {
+	if rw.writing || rw.readers > 0 {
+		return false
+	}
+	rw.writing = true
+	return true
+}
+
+// Unlock unlocks rw for writing. It is a run-time error if rw is not locked for
+// writing on entry to Unlock.
 func (rw *RWMutex) Unlock() {
+	if !rw.writing {
+		fatal("sync: Unlock of unlocked RWMutex")
+	}
+	if n := len(rw.waitingReaders.queue); n > 0 {
+		rw.writing = false
+		rw.readers = n
+		rw.waitingReaders.wakeAll()
+		return
+	}
+	if len(rw.waitingWriters.queue) > 0 {
+		rw.waitingWriters.wake()
+		return
+	}
 	rw.writing = false
-	wake()
+}
+
+// RLocker returns a [Locker] interface that implements the [Locker.Lock] and
+// [Locker.Unlock] methods by calling rw.RLock and rw.RUnlock.
+func (rw *RWMutex) RLocker() Locker {
+	return &rlocker{rw}
+}
+
+type rlocker struct {
+	rw *RWMutex
+}
+
+func (r *rlocker) Lock()   { r.rw.RLock() }
+func (r *rlocker) Unlock() { r.rw.RUnlock() }
+
+// Cond implements a condition variable, a rendezvous point for goroutines
+// waiting for or announcing the occurrence of an event.
+//
+// Each Cond has an associated Locker L (often a [*Mutex] or [*RWMutex]), which
+// must be held when changing the condition and when calling the [Cond.Wait]
+// method.
+type Cond struct {
+	// L is held while observing or changing the condition
+	L Locker
+
+	waiting waiters
+}
+
+// NewCond returns a new Cond with Locker l.
+func NewCond(l Locker) *Cond {
+	return &Cond{L: l}
+}
+
+// Wait atomically unlocks c.L and suspends execution of the calling goroutine.
+// After later resuming execution, Wait locks c.L before returning.
+func (c *Cond) Wait() {
+	woken := make(chan int, 1)
+	c.waiting.queue = append(c.waiting.queue, woken)
+	c.L.Unlock()
+	<-woken
+	c.L.Lock()
+}
+
+// Signal wakes one goroutine waiting on c, if there is any.
+func (c *Cond) Signal() {
+	c.waiting.wake()
+}
+
+// Broadcast wakes all goroutines waiting on c.
+func (c *Cond) Broadcast() {
+	c.waiting.wakeAll()
 }
 
 // A WaitGroup waits for a collection of goroutines to finish. The main
@@ -113,7 +256,8 @@ func (rw *RWMutex) Unlock() {
 //
 // A WaitGroup must not be copied after first use.
 type WaitGroup struct {
-	n int
+	n       int
+	waiting waiters
 }
 
 // Add adds delta, which may be negative, to the WaitGroup counter.
@@ -122,8 +266,8 @@ func (wg *WaitGroup) Add(delta int) {
 	if wg.n < 0 {
 		panic("sync: negative WaitGroup counter")
 	}
-	if wg.n <= 0 {
-		wake()
+	if wg.n == 0 {
+		wg.waiting.wakeAll()
 	}
 }
 
@@ -134,12 +278,12 @@ func (wg *WaitGroup) Done() {
 
 // Wait blocks until the WaitGroup counter is zero.
 func (wg *WaitGroup) Wait() {
-	for wg.n > 0 {
-		<-parked
+	if wg.n > 0 {
+		c := make(chan int, 1)
+		if wg.n > 0 {
+			wg.waiting.sleep(c)
+		}
 	}
-	// Pass the wakeup on: several goroutines may be waiting on the same group,
-	// and each token only ever wakes one of them.
-	wake()
 }
 
 // Go calls f in a new goroutine and adds that task to the WaitGroup.
@@ -165,6 +309,7 @@ func (wg *WaitGroup) Go(f func()) {
 // A Once must not be copied after first use.
 type Once struct {
 	done bool
+	m    Mutex
 }
 
 // Do calls the function f if and only if Do is being called for the first time
@@ -173,8 +318,13 @@ func (o *Once) Do(f func()) {
 	if o.done {
 		return
 	}
-	o.done = true
-	f()
+	// A call while the first is running waits for it to finish.
+	o.m.Lock()
+	defer o.m.Unlock()
+	if !o.done {
+		defer func() { o.done = true }()
+		f()
+	}
 }
 
 // OnceFunc returns a function that invokes f only once. The returned function

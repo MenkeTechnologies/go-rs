@@ -37,6 +37,34 @@ pub struct Program {
     /// what tells the compiler that declaration is an untyped constant it may
     /// fold and range-check.
     pub untyped_consts: Vec<(String, u32)>,
+    /// The types the parser had to give a name of its own ([`Instance`]).
+    pub instances: Vec<Instance>,
+}
+
+/// A type whose name in the program is not the one Go shows: an instantiation
+/// written with concrete arguments (`Stack[int]`), or a type declared in a
+/// function body beside another of its name ([`crate::instances`]).
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub name: String,
+    /// The declared name, and the type arguments as written types — none for a
+    /// local type.
+    pub base: String,
+    pub args: Vec<String>,
+}
+
+/// Separates an instance's name from its number. It is a letter, so the name is
+/// one word to everything that reads a type spelling.
+pub const INSTANCE_MARK: char = 'ǃ';
+
+/// The name of instance number `n` of `base`.
+pub fn instance_name(base: &str, n: usize) -> String {
+    format!("{base}{INSTANCE_MARK}{n}")
+}
+
+/// The generic type an instance's name was made from; `ty` itself otherwise.
+pub fn instance_base(ty: &str) -> &str {
+    ty.split_once(INSTANCE_MARK).map_or(ty, |(base, _)| base)
 }
 
 /// What selector `x.name` denotes on a struct type, by Go's rule: the
@@ -230,6 +258,19 @@ pub struct Func {
     /// declaration order. Their bindings reach the body at run time through
     /// the type-argument channel (`host::GTARG`).
     pub type_params: Vec<String>,
+    /// What a call of a generic function infers its type arguments from.
+    pub inference: Inference,
+}
+
+/// The types of a generic function's signature with the type arguments the
+/// erased [`Param::ty`] drops.
+#[derive(Debug, Clone, Default)]
+pub struct Inference {
+    /// Each parameter's type (`*Stack[T]`).
+    pub params: Vec<String>,
+    /// The type parameters whose constraint has one composite core type
+    /// (`M ~map[K]V`), with that type.
+    pub cores: Vec<(String, String)>,
 }
 
 /// A single function parameter: a name and its declared Go type.

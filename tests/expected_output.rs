@@ -28,7 +28,36 @@ macro_rules! programs {
 }
 
 programs! {
+    defer_recover_order
+    errorf_wrapping
+    generic_collections
+    generic_constraints
+    generic_containers
+    generic_written_types
+    go_defer_type_arguments
+    goroutine_patterns
+    iter_pull_and_spread_defer
+    local_types_same_name
     select_nil_channel_and_parked_send
+    sync_waiting
+    type_assertion_panic_text
     typed_nil_pointer_in_interface
     value_method_through_nil_pointer
+}
+
+/// Unlocking an unlocked mutex is a fatal error, which no `recover` catches and
+/// no deferred call outlives.
+#[test]
+fn unlock_of_unlocked_mutex_is_fatal() {
+    let src = "package main\n\
+        import (\"fmt\"; \"sync\")\n\
+        func main() {\n\
+        \tdefer fmt.Println(\"deferred\")\n\
+        \tdefer func() { recover() }()\n\
+        \tvar mu sync.Mutex\n\
+        \tfmt.Println(\"start\")\n\
+        \tmu.Unlock()\n\
+        }\n";
+    let err = gors::run_program(src, "").unwrap_err();
+    assert_eq!(err, "fatal error: sync: unlock of unlocked mutex");
 }
