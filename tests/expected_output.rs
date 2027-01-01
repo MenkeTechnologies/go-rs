@@ -1,5 +1,5 @@
 //! Programs of the parity corpus whose reference stdout is checked in
-//! (`tests/expected/*.out`, recorded by `tests/expected/capture.sh`), so the
+//! (`tests/expected/*.txt`, recorded by `tests/expected/capture.sh`), so the
 //! comparison runs where no `go` toolchain is installed.
 
 use std::path::Path;
@@ -12,7 +12,8 @@ fn check(name: &str) {
         .arg(root.join(format!("parity-scripts/{name}.go")))
         .output()
         .expect("spawn go binary");
-    let want = std::fs::read(root.join(format!("tests/expected/{name}.out"))).expect("read .out");
+    let want = std::fs::read(root.join(format!("tests/expected/{name}.txt")))
+        .expect("read expected output");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&want),

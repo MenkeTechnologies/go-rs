@@ -5,5 +5,5 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 for name in "$@"; do
-  "${GORS_PARITY_GO:-go}" run "$ROOT/parity-scripts/$name.go" >"$ROOT/tests/expected/$name.out"
+  "${GORS_PARITY_GO:-go}" run "$ROOT/parity-scripts/$name.go" >"$ROOT/tests/expected/$name.txt"
 done

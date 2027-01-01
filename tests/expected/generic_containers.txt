@@ -1,0 +1,14 @@
+{a 2} <nil>
+{ 0} id 2: not found true
+*main.memRepo[int,main.Event]
+{x 0} {y 1} {z 2} { 0} false
+map[1:[b] 2:[aa cc]]
+L4 Rno
+<1 2> 11 5
+<1 2> main.Vec[float64] [7]
+33
+a b c d 
+[a b c d]
+i <1 2> 2
+true
+interface conversion: interface {} is main.Vec[int], not main.Vec[float64]

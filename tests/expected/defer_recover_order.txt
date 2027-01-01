@@ -1,0 +1,18 @@
+2 <nil>
+-1 caught: runtime error: integer divide by zero
+inner rec second
+nested defer 1
+rec: first
+20 2 10 1 0 0 
+12 outer re-x
+open a
+open b
+body
+close b
+close a
+true runtime.boundsError runtime error: index out of range [5] with length 1
+runtime error: slice bounds out of range [:5] with capacity 4
+runtime error: invalid memory address or nil pointer dereference
+runtime error: makeslice: len out of range
+close of nil channel
+runtime error: cannot convert slice with length 3 to array or pointer to array with length 4

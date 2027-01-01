@@ -171,11 +171,11 @@ Real Go, executed on fusevm:
 | Inline FFI     | `rust { pub extern "C" fn … }` blocks compile to a cached `cdylib` on first run and are callable by name from Go |
 
 Goroutines, channels, and `select` run on a **cooperative scheduler in the
-shared `fusevm` VM** (`fusevm::sched`, from the pinned `fusevm` 0.26.9): each
+shared `fusevm` VM** (`fusevm::sched`, from the pinned `fusevm` 0.26.13): each
 goroutine is its own VM sharing the program, the package-level variables and the single-threaded heap,
-yielding at channel operations. **Generics are handled by erasure** — type-parameter and
-type-argument brackets are consumed and dropped, and the dynamically-typed value
-model runs one erased body for every instantiation. A call to a generic
+yielding at channel operations. **A generic type is instantiated for each
+set of type arguments written for it; a generic function is one erased body** that
+the dynamically-typed value model runs for every instantiation. A call to a generic
 function hands the callee its type arguments through a side channel, which the
 prologue binds to hidden locals; the body's `T(x)` conversions, `var z T` zero
 values and `make([]T, n)` read them. A method of a generic *type* reads them off
@@ -410,10 +410,6 @@ superset):
   of calling the runtime's `clone`.
   `fmt`/`strings`/`strconv`/`math`/`sort`/`os` are provided by the native
   runtime layer instead.
-- **A generic function called through a function value, or by `go` / `defer`,
-  is not told its type arguments**, so `var zero T` there is nil. A written
-  generic type is erased to its bare name, so an assertion cannot tell
-  `*Node[int]` from `*Node[float64]` (see [`BUGS.md`](BUGS.md)).
 - **A defined type in a map nested inside a struct field or slice element prints
   bare.** `fmt` renders a value through its `String()` / `Error()` as an
   operand, an element, an interface value and an exported field; a nested map is

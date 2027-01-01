@@ -1,0 +1,15 @@
+0
+[4] 0
+true {0 0} 0
+[a b]
+0 false
+{0 0} false
+4!
+123
+3
+{0 0}
+ok
+{0 0} false
+"" false
+12586269025
+0 false

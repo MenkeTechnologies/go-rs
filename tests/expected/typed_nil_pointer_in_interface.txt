@@ -1,0 +1,24 @@
+true false
+<nil>
+*main.E <nil> <nil>
+true
+true true
+code 3 true
+false true
+false
+quiet quiet false
+false nil-N
+nil-N
+false false nil-N
+false <nil> true
+*plain true
+asserted true
+false false true false [<nil> nil-N <nil> 3]
+false true
+false
+false true
+(*main.plain)(nil)
+false <nil>
+rec runtime error: invalid memory address or nil pointer dereference
+rec runtime error: invalid memory address or nil pointer dereference
+done

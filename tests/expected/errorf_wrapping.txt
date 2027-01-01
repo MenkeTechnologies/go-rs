@@ -1,0 +1,16 @@
+x: a *fmt.wrapError "x: a"
+true true
+a and b 3 *fmt.wrapErrors true <nil>
+read 3 of f: EOF *fmt.wrapError true
+v my4 true 4
+plain 4 *errors.errorString
+bad %!w(int=3)
+nil %!w(<nil>) true
+a 1 true
+100% a    |b
+in: a
+%!w(*errors.errorString=&{a})
+%!w(main.MyErr={1}) 3
+%!w(int=4) no args
+   42 a
+false

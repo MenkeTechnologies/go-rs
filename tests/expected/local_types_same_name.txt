@@ -1,0 +1,9 @@
+5 sx 2.5
+{X:1} main.T
+{Y:a} main.T
+[]main.Pair[string,int]
+false
+float
+%!w(*errors.errorString=&{gone})
+0
+map[string]main.Pair[int,[]string] main.Pair[int,[]string]

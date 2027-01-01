@@ -493,7 +493,7 @@ const CORPUS: &[Entry] = &[
         "T[…]",
         "Type",
         "T[K, V]",
-        "A generic type reference. Type arguments are erased: `Stack[int]` types as `Stack`, and a type parameter's zero value is nil rather than the concrete type's zero.",
+        "A generic type reference. Each set of type arguments is a type of its own: `%T`, assertions and type switches tell `Stack[int]` from `Stack[string]`.",
         "func Sum[T Number](xs []T) T",
     ),
     // ── Conversion (compiler.rs `is_conversion_type` → host.rs `b_conv`) ──
@@ -803,7 +803,7 @@ const CORPUS: &[Entry] = &[
         "fmt.Sprintf",
         "Package fmt",
         "fmt.Sprintf(format string, a …any) string",
-        "The `Printf` rendering returned as a string. This is also the workhorse behind `fmt.Errorf`.",
+        "The `Printf` rendering returned as a string. `%w` is a bad verb here; only `fmt.Errorf` takes it.",
         "s := fmt.Sprintf(\"%d-%s\", 42, \"go\")",
     ),
     e(

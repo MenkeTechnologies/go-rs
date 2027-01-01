@@ -1,0 +1,17 @@
+3 1.5
+4 s
+0 true true true {0}
+int 1 string a slice 1 stringer 3.0C other float64 other main.Int8
+[3 6]
+5 9
+4 true
+0 false
+[[7 10] [15 22]]
+-56 -56
+0.3
+evict a 1
+map[b:2]
+0
+string q
+*main.Queue[int] main.Matrix[int] *main.Cache[string,int]
+0 0 true

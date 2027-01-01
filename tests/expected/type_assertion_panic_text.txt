@@ -1,0 +1,18 @@
+interface conversion: interface {} is string, not int
+interface conversion: interface {} is string, not main.In
+interface conversion: interface {} is string, not []int
+interface conversion: interface {} is string, not map[string]main.Sq
+interface conversion: main.Shape is main.Sq, not *main.Ci
+interface conversion: interface {} is nil, not int
+interface conversion: main.Shape is nil, not main.Sq
+interface conversion: string is not main.Shape: missing method Area
+interface conversion: interface is nil, not main.Shape
+interface conversion: interface {} is []string, not []int
+interface conversion: interface {} is main.In, not int
+interface conversion: interface {} is *main.Sq, not main.Sq
+interface conversion: interface {} is main.errX, not main.Sq
+interface conversion: error is main.errX, not *main.errX
+interface conversion: main.errX is not fmt.Stringer: missing method String
+interface conversion: interface {} is main.errX, not func(int) string
+interface conversion: interface {} is main.errX, not uint8
+interface conversion: interface {} is main.errX, not chan int
