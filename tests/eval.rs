@@ -859,7 +859,13 @@ fn cli_build_produces_a_runnable_native_binary() {
     ]);
     assert!(ok, "go build should succeed");
     let run = Command::new(&out).output().expect("run native binary");
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "42\n",
+        "{}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
     let _ = std::fs::remove_file(&out);
 }
 
