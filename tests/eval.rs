@@ -869,6 +869,32 @@ fn cli_build_produces_a_runnable_native_binary() {
     let _ = std::fs::remove_file(&out);
 }
 
+/// The embedded program's length is read as an aligned word whatever that
+/// length is: eight programs, each a byte longer than the last.
+#[test]
+fn native_binaries_run_at_every_program_length() {
+    let lib = std::path::Path::new(env!("CARGO_BIN_EXE_go")).with_file_name("libgors.a");
+    if !lib.exists() || Command::new("cc").arg("--version").output().is_err() {
+        return; // environment can't link; not a go-rs failure
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("p.go"), dir.path().join("p"));
+    for n in 0..8 {
+        let text = "x".repeat(n);
+        std::fs::write(
+            &src,
+            format!("package main\nfunc main() {{ println(\"{text}\") }}\n"),
+        )
+        .unwrap();
+        let (_o, ok) = run_args(&["build", "-o", out.to_str().unwrap(), src.to_str().unwrap()]);
+        assert!(ok, "go build should succeed");
+        let run = Command::new(&out).output().expect("run native binary");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{}: {stderr}", run.status);
+        assert_eq!(stderr, format!("{text}\n"));
+    }
+}
+
 #[test]
 fn multi_value_return_and_destructure() {
     let src = "\
