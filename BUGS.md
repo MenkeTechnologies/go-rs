@@ -463,27 +463,6 @@ fmt.Println(uint64(math.MaxUint64 >> 1)) // go: 9223372036854775807   go-rs: 184
 `big` is held as `uint64(-1)` (above), so at run time it is a `uint64` bit
 pattern with no static type to make `>>` logical.
 
-## Transcendental `math` functions differ from Go in the last bit
-
-```go
-for i := 0; i < 20000; i++ {
-	v := -700 + float64(float64(i)*0.0713)
-	fmt.Println(math.Pow(1.0001, v), math.Sin(v), math.Atan(v))
-}
-// go-rs differs from go 1.27.1 (darwin/arm64) in the last printed digit on
-// 19894 of the Pow lines, 5452 Sin, 5531 Atan, 7846 Hypot, 5044 Log10, ...
-```
-
-`Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Atan2`, `Sinh`, `Cosh`, `Tanh`,
-`Exp`, `Log`, `Log2`, `Log10`, `Pow`, `Cbrt` and `Hypot` are host builtins over
-Rust's `f64` methods, which call the platform's libm. Go computes them with its
-own algorithms (`math/sin.go`, `pow.go`, …), so the two agree only to within an
-ulp or so. `Sqrt`, `Floor`, `Ceil`, `Trunc`, `Abs`, `Mod` and `Copysign` are
-exact in both and agree. Closing it means porting Go's algorithms; for byte
-parity the port also has to fuse `x*y + z` into one rounding wherever Go's
-compiler does, which on arm64 (and not on amd64) is every such expression —
-the same reason a user's own `a*b + c` can differ from Go on arm64.
-
 ## Negating a named floating-point zero constant gives a signed zero
 
 ```go
@@ -503,6 +482,21 @@ fmt.Printf("%T\n", slices.Values([]int{1}))   // go: iter.Seq[int]   go-rs: func
 
 The parser reads `iter.Seq[V]` and `iter.Seq2[K, V]` as the function types they
 are defined over, which is what a call infers its type arguments from.
+
+## `x*y + z` in a program is rounded twice on arm64
+
+```go
+v := []float64{0.1, 10, -1}
+fmt.Println(v[0]*v[1] + v[2])   // go on arm64: 5.551115123125783e-17   go on amd64, go-rs: 0
+```
+
+Go's arm64 compiler fuses a product that is added or subtracted into one
+rounding (`FMADDD`), as the spec allows, and its amd64 compiler does not. go-rs evaluates the two
+operations separately everywhere, which is amd64's answer. The `math` functions
+are not affected: `src/gomath.rs` is Go's algorithms with the fusing of the
+architecture it runs on. Fusing in compiled code needs a fused multiply-add op in
+fusevm: a host builtin gives the value but keeps the loop it is in out of the
+JIT.
 
 ## A string cannot hold invalid UTF-8
 

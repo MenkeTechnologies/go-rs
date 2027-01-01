@@ -826,11 +826,7 @@ pub const MATH_SOURCE: &[&str] = &[
     "Ldexp",
     "Dim",
     "Remainder",
-    "Log1p",
-    "Expm1",
-    "Gamma",
-    "Erf",
-    "Erfc",
+    "Sincos",
     "Nextafter",
     "Nextafter32",
     "RoundToEven",
@@ -2584,9 +2580,11 @@ fn stdlib_func_sig(pkg: &str, func: &str) -> Option<&'static str> {
             "math",
             "Abs" | "Sqrt" | "Floor" | "Ceil" | "Round" | "Trunc" | "Sin" | "Cos" | "Tan" | "Asin"
             | "Acos" | "Atan" | "Sinh" | "Cosh" | "Tanh" | "Exp" | "Log" | "Log2" | "Log10"
-            | "Cbrt",
+            | "Cbrt" | "Exp2" | "Expm1" | "Log1p" | "Asinh" | "Acosh" | "Atanh" | "Erf" | "Erfc"
+            | "Gamma",
         ) => "(x float64) float64",
         ("math", "Pow" | "Mod" | "Hypot" | "Max" | "Min" | "Atan2") => "(x, y float64) float64",
+        ("math", "FMA") => "(x, y, z float64) float64",
         ("math", "Copysign") => "(f, sign float64) float64",
         ("math", "Float64bits") => "(f float64) uint64",
         ("math", "Float64frombits") => "(b uint64) float64",

@@ -16,6 +16,7 @@ pub mod compiler;
 pub mod dap;
 pub mod embed;
 pub mod escape;
+mod gomath;
 pub mod host;
 pub mod instances;
 mod isprint;

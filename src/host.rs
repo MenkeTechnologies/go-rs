@@ -8228,6 +8228,7 @@ fn is_num_operand(v: &Value) -> bool {
 /// to. Split/Fields return heap slices; Join reads one.
 pub mod stdlib {
     use super::{go_str, heap_alloc, pop_args, HostObj, HEAP};
+    use crate::gomath;
     use fusevm::{Value, VM};
     use std::cell::RefCell;
 
@@ -8289,6 +8290,16 @@ pub mod stdlib {
     pub const LOG2: u16 = 919;
     pub const LOG10: u16 = 920;
     pub const CBRT: u16 = 921;
+    pub const EXP2: u16 = 1050;
+    pub const EXPM1: u16 = 1051;
+    pub const LOG1P: u16 = 1052;
+    pub const ASINH: u16 = 1053;
+    pub const ACOSH: u16 = 1054;
+    pub const ATANH: u16 = 1055;
+    pub const ERF: u16 = 1056;
+    pub const ERFC: u16 = 1057;
+    pub const GAMMA: u16 = 1058;
+    pub const FMA: u16 = 1059;
     // math IEEE special values.
     pub const INF: u16 = 922;
     pub const NAN: u16 = 923;
@@ -8415,6 +8426,16 @@ pub mod stdlib {
             ("math", "Log2") => LOG2,
             ("math", "Log10") => LOG10,
             ("math", "Cbrt") => CBRT,
+            ("math", "Exp2") => EXP2,
+            ("math", "Expm1") => EXPM1,
+            ("math", "Log1p") => LOG1P,
+            ("math", "Asinh") => ASINH,
+            ("math", "Acosh") => ACOSH,
+            ("math", "Atanh") => ATANH,
+            ("math", "Erf") => ERF,
+            ("math", "Erfc") => ERFC,
+            ("math", "Gamma") => GAMMA,
+            ("math", "FMA") => FMA,
             ("math", "Inf") => INF,
             ("math", "NaN") => NAN,
             ("math", "IsInf") => IS_INF,
@@ -8668,26 +8689,40 @@ pub mod stdlib {
         vm.register_builtin(CEIL, |vm, a| math1(vm, a, f64::ceil));
         vm.register_builtin(ROUND, |vm, a| math1(vm, a, f64::round));
         vm.register_builtin(TRUNC, |vm, a| math1(vm, a, f64::trunc));
-        vm.register_builtin(POW, |vm, a| math2(vm, a, f64::powf));
+        vm.register_builtin(POW, |vm, a| math2(vm, a, gomath::pow));
         vm.register_builtin(MOD_F, |vm, a| math2(vm, a, |x, y| x % y));
-        vm.register_builtin(HYPOT, |vm, a| math2(vm, a, f64::hypot));
+        vm.register_builtin(HYPOT, |vm, a| math2(vm, a, gomath::hypot));
         vm.register_builtin(MAX_F, |vm, a| math2(vm, a, go_max));
         vm.register_builtin(MIN_F, |vm, a| math2(vm, a, go_min));
-        vm.register_builtin(SIN, |vm, a| math1(vm, a, f64::sin));
-        vm.register_builtin(COS, |vm, a| math1(vm, a, f64::cos));
-        vm.register_builtin(TAN, |vm, a| math1(vm, a, f64::tan));
-        vm.register_builtin(ASIN, |vm, a| math1(vm, a, f64::asin));
-        vm.register_builtin(ACOS, |vm, a| math1(vm, a, f64::acos));
-        vm.register_builtin(ATAN, |vm, a| math1(vm, a, f64::atan));
-        vm.register_builtin(ATAN2, |vm, a| math2(vm, a, f64::atan2));
-        vm.register_builtin(SINH, |vm, a| math1(vm, a, f64::sinh));
-        vm.register_builtin(COSH, |vm, a| math1(vm, a, f64::cosh));
-        vm.register_builtin(TANH, |vm, a| math1(vm, a, f64::tanh));
-        vm.register_builtin(EXP, |vm, a| math1(vm, a, f64::exp));
-        vm.register_builtin(LOG, |vm, a| math1(vm, a, f64::ln));
-        vm.register_builtin(LOG2, |vm, a| math1(vm, a, f64::log2));
-        vm.register_builtin(LOG10, |vm, a| math1(vm, a, f64::log10));
-        vm.register_builtin(CBRT, |vm, a| math1(vm, a, f64::cbrt));
+        vm.register_builtin(SIN, |vm, a| math1(vm, a, gomath::sin));
+        vm.register_builtin(COS, |vm, a| math1(vm, a, gomath::cos));
+        vm.register_builtin(TAN, |vm, a| math1(vm, a, gomath::tan));
+        vm.register_builtin(ASIN, |vm, a| math1(vm, a, gomath::asin));
+        vm.register_builtin(ACOS, |vm, a| math1(vm, a, gomath::acos));
+        vm.register_builtin(ATAN, |vm, a| math1(vm, a, gomath::atan));
+        vm.register_builtin(ATAN2, |vm, a| math2(vm, a, gomath::atan2));
+        vm.register_builtin(SINH, |vm, a| math1(vm, a, gomath::sinh));
+        vm.register_builtin(COSH, |vm, a| math1(vm, a, gomath::cosh));
+        vm.register_builtin(TANH, |vm, a| math1(vm, a, gomath::tanh));
+        vm.register_builtin(EXP, |vm, a| math1(vm, a, gomath::exp));
+        vm.register_builtin(LOG, |vm, a| math1(vm, a, gomath::log));
+        vm.register_builtin(LOG2, |vm, a| math1(vm, a, gomath::log2));
+        vm.register_builtin(LOG10, |vm, a| math1(vm, a, gomath::log10));
+        vm.register_builtin(CBRT, |vm, a| math1(vm, a, gomath::cbrt));
+        vm.register_builtin(EXP2, |vm, a| math1(vm, a, gomath::exp2));
+        vm.register_builtin(EXPM1, |vm, a| math1(vm, a, gomath::expm1));
+        vm.register_builtin(LOG1P, |vm, a| math1(vm, a, gomath::log1p));
+        vm.register_builtin(ASINH, |vm, a| math1(vm, a, gomath::asinh));
+        vm.register_builtin(ACOSH, |vm, a| math1(vm, a, gomath::acosh));
+        vm.register_builtin(ATANH, |vm, a| math1(vm, a, gomath::atanh));
+        vm.register_builtin(ERF, |vm, a| math1(vm, a, gomath::erf));
+        vm.register_builtin(ERFC, |vm, a| math1(vm, a, gomath::erfc));
+        vm.register_builtin(GAMMA, |vm, a| math1(vm, a, gomath::gamma));
+        vm.register_builtin(FMA, |vm, a| {
+            let args = pop_args(vm, a);
+            let f = |i: usize| args.get(i).map_or(0.0, |v| v.to_float());
+            Value::Float(f(0).mul_add(f(1), f(2)))
+        });
         // Go's `Inf(sign)`: `+Inf` for `sign >= 0`, `-Inf` otherwise.
         vm.register_builtin(INF, |vm, a| {
             let sign = pop_args(vm, a).first().map_or(0, |v| v.to_int());
